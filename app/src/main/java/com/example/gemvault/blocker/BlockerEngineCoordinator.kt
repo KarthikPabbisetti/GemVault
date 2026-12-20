@@ -89,6 +89,8 @@ class BlockerEngineCoordinator private constructor(context: Context) {
         if (!isCollectingStarted.compareAndSet(false, true)) {
             return
         }
+        // Refresh OEM intent resolution after unlock; Direct Boot may initially return no handlers.
+        reloadExternalRulesFromAssets()
         scope.launch {
             runCatching {
                 val baseRulesFlow = combine(
@@ -178,14 +180,9 @@ class BlockerEngineCoordinator private constructor(context: Context) {
     }
 
     fun ensureUnlockedRulesStarted() {
-        val userManager = appContext.getSystemService(Context.USER_SERVICE) as? UserManager
-        if (userManager != null && !userManager.isUserUnlocked) {
-            return
-        }
-        focusCoordinator.ensureUnlockedRestored()
-        if (!snapshot.isInitialized) {
-            startCollectingRules()
-        }
+        // startCollectingRules performs the unlock check and CAS; an initialized snapshot must
+        // not prevent restart after the collector's onFailure branch clears isCollectingStarted.
+        startCollectingRules()
     }
 
     fun getActiveFocusState(): FocusRuntimeState? = focusCoordinator.runtimeState.value
@@ -390,7 +387,13 @@ class BlockerEngineCoordinator private constructor(context: Context) {
             packageName,
             snapshot.categoriesByPackage[packageName]
         )
-        if (FocusEngineCoordinator.isPackageBlockedByActiveFocus(activeFocus, packageName, isAlwaysAllowed)) {
+        if (FocusEngineCoordinator.isPackageBlockedByActiveFocus(
+                activeFocus,
+                packageName,
+                isAlwaysAllowed,
+                rules = externalRules
+            )
+        ) {
             return true
         }
         if (isPackageBlockedByActiveSchedule(packageName, now)) {

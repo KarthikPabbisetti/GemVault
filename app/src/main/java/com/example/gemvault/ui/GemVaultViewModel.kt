@@ -52,6 +52,7 @@ import com.example.gemvault.focus.StartFocusLauncherState
 import com.example.gemvault.focus.UltraFocusConfig
 import com.example.gemvault.overlay.GuidedPermissionOverlay
 import com.example.gemvault.scheduler.ScheduleAlarmManager
+import com.example.gemvault.scheduler.ScheduleTriggerCalculator
 import com.example.gemvault.scheduler.ServiceHealthWatchdog
 import com.example.gemvault.service.AmbientAudioService
 import com.example.gemvault.service.FocusEngineService
@@ -929,6 +930,9 @@ class GemVaultViewModel(application: Application) : AndroidViewModel(application
         oneTimeDateKey: String? = null
     ) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (!ScheduleTriggerCalculator.isValidTimeRange(startMinuteOfDay, endMinuteOfDay)) {
+                return@launch
+            }
             val existing = if (scheduleId > 0L) scheduleDao.getById(scheduleId) else null
             if (isScheduleLockedStrictNow(existing)) {
                 return@launch

@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.os.UserManager
 import com.example.gemvault.AppDeviceAdminReceiver
 import com.example.gemvault.DetoxTimerManager
+import com.example.gemvault.ExternalDetectionRules
 import com.example.gemvault.ShortsDetectionRules
 import com.example.gemvault.data.local.DirectBootLockStore
 import com.example.gemvault.data.local.GemVaultDatabase
@@ -1147,11 +1148,16 @@ class FocusEngineCoordinator private constructor(context: Context) {
         fun isPackageBlockedByActiveFocus(
             runtime: FocusRuntimeState?,
             packageName: String,
-            isAlwaysAllowed: Boolean
+            isAlwaysAllowed: Boolean,
+            rules: ExternalDetectionRules = ExternalDetectionRules()
         ): Boolean {
             if (runtime == null || runtime.isBreakActive || isAlwaysAllowed) return false
             if (runtime.config.ultraFocus.blockHomeScreen) {
-                if (ShortsDetectionRules.isSettingsPackage(packageName)) return false
+                if (!ShortsDetectionRules.isPackageInstaller(packageName) &&
+                    ShortsDetectionRules.isSettingsPackage(packageName, rules)
+                ) {
+                    return false
+                }
                 val ytStudyAllowed = runtime.config.ultraFocus.youtubeStudyMode &&
                     packageName == ShortsDetectionRules.YOUTUBE_PACKAGE &&
                     packageName !in runtime.config.blockedPackages

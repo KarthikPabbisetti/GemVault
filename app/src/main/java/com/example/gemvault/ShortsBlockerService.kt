@@ -611,7 +611,8 @@ class ShortsBlockerService : AccessibilityService() {
         if (FocusEngineCoordinator.isPackageBlockedByActiveFocus(
                 runtime = activeFocus,
                 packageName = activePackage,
-                isAlwaysAllowed = isAlwaysAllowedPkg
+                isAlwaysAllowed = isAlwaysAllowedPkg,
+                rules = rules
             )
         ) {
             AppBlockerInterceptor.enforceWholeAppHardBlock(
@@ -1059,7 +1060,8 @@ class ShortsBlockerService : AccessibilityService() {
             val blockedByFocus = FocusEngineCoordinator.isPackageBlockedByActiveFocus(
                 runtime = activeFocus,
                 packageName = pkg,
-                isAlwaysAllowed = isAlwaysAllowed
+                isAlwaysAllowed = isAlwaysAllowed,
+                rules = rules
             )
             val blockedBySchedule = pkg in activeScheduleBlockedPackages
             val blockedByDetox = (isYtDetoxStrict && pkg in rules.youtubePackages) ||

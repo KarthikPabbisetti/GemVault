@@ -315,7 +315,8 @@ object AppBlockerInterceptor {
             if (FocusEngineCoordinator.isPackageBlockedByActiveFocus(
                     runtime = activeRuntime,
                     packageName = packageName,
-                    isAlwaysAllowed = false
+                    isAlwaysAllowed = false,
+                    rules = BlockerEngineCoordinator.getInstance(appContext).externalRules
                 )
             ) {
                 val appName = resolveAppDisplayName(appContext, packageName)
