@@ -61,6 +61,9 @@ data class ScheduleWindowTrigger(
  */
 object ScheduleTriggerCalculator {
 
+    fun isValidTimeRange(startMinuteOfDay: Int, endMinuteOfDay: Int): Boolean =
+        startMinuteOfDay != endMinuteOfDay
+
     fun computeUpcomingWindow(
         schedule: ScheduleEntity,
         now: LocalDateTime = LocalDateTime.now(),
@@ -88,6 +91,7 @@ object ScheduleTriggerCalculator {
         nowEpochMs: Long,
         zone: ZoneId
     ): ScheduleWindowTrigger? {
+        if (!isValidTimeRange(schedule.startMinuteOfDay, schedule.endMinuteOfDay)) return null
         val startTime = LocalTime.of(
             (schedule.startMinuteOfDay / 60).coerceIn(0, 23),
             (schedule.startMinuteOfDay % 60).coerceIn(0, 59)

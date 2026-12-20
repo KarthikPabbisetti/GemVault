@@ -1,6 +1,11 @@
 package com.example.gemvault
 
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import org.json.JSONObject
 import java.util.Locale
 
@@ -135,12 +140,50 @@ data class ExternalDetectionRules(
         )
 
         fun loadFromAssets(context: Context): ExternalDetectionRules {
-            return runCatching {
+            val parsed = runCatching {
                 val jsonText = context.assets.open("detection_rules.json")
                     .bufferedReader()
                     .use { it.readText() }
                 parseJson(jsonText)
             }.getOrElse { ExternalDetectionRules() }
+            return parsed.copy(
+                settingsPackages = parsed.settingsPackages + resolveSystemSettingsPackages(context)
+            )
+        }
+
+        private fun resolveSystemSettingsPackages(context: Context): Set<String> {
+            val packageManager = context.packageManager
+            val appDetailsIntent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null)
+            )
+            val intents = listOf(
+                Intent(Settings.ACTION_SETTINGS),
+                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+                appDetailsIntent
+            )
+            return buildSet {
+                for (intent in intents) {
+                    val handlers = runCatching {
+                        packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+                    }.getOrDefault(emptyList())
+                    for (handler in handlers) {
+                        val activity = handler.activityInfo ?: continue
+                        val packageName = activity.packageName ?: continue
+                        if (packageName == context.packageName ||
+                            ShortsDetectionRules.isPackageInstaller(packageName)
+                        ) {
+                            continue
+                        }
+                        val applicationInfo = activity.applicationInfo ?: continue
+                        val systemFlags = ApplicationInfo.FLAG_SYSTEM or
+                            ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
+                        if ((applicationInfo.flags and systemFlags) != 0) {
+                            add(packageName)
+                        }
+                    }
+                }
+            }
         }
 
         fun parseJson(jsonText: String): ExternalDetectionRules {
