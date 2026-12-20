@@ -1,0 +1,30 @@
+# Add project specific R8 rules here.
+# AGP will combine all keep rule files in src/main/keepRules to pass to R8
+#
+# For more details, see
+#   https://d.android.com/r/tools/r8/keep-rules
+
+# Keep WorkManager ListenableWorker subclasses instantiated via reflection
+-keep class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+-keep class com.example.gemvault.receiver.BootReconciliationWorker { *; }
+-keep class com.example.gemvault.scheduler.ServiceHealthWorker { *; }
+-keep class com.example.gemvault.scheduler.ScheduleSyncWorker { *; }
+-keep class com.example.gemvault.data.usage.UsageRollupWorker { *; }
+
+# Keep AndroidManifest services, receivers, and Glance widgets
+-keep class com.example.gemvault.MainActivity { *; }
+-keep class com.example.gemvault.ShortsBlockerService { *; }
+-keep class com.example.gemvault.service.FocusEngineService { *; }
+-keep class com.example.gemvault.service.AmbientAudioService { *; }
+-keep class com.example.gemvault.AppDeviceAdminReceiver { *; }
+-keep class com.example.gemvault.receiver.BootPersistenceReceiver { *; }
+-keep class com.example.gemvault.scheduler.ScheduleAlarmReceiver { *; }
+-keep class com.example.gemvault.scheduler.ScheduleExactAlarmPermissionReceiver { *; }
+-keep class com.example.gemvault.widget.FocusStreakWidget { *; }
+-keep class com.example.gemvault.widget.FocusStreakWidgetReceiver { *; }
+-keep class com.example.gemvault.widget.UsageSummaryWidget { *; }
+-keep class com.example.gemvault.widget.UsageSummaryWidgetReceiver { *; }
+-keep class * extends androidx.glance.appwidget.GlanceAppWidget { *; }
+-keep class * extends androidx.glance.appwidget.GlanceAppWidgetReceiver { *; }

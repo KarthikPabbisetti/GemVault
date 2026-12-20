@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">GemVault</string>
+    <string name="app_subtitle">Digital Detox &amp; Shorts/Reels Blocker</string>
+    <string name="youtube_blocker_title">YouTube Shorts Blocker</string>
+    <string name="instagram_blocker_title">Instagram Reels Blocker</string>
+    <string name="arrow_forward">➔</string>
+    <string name="back_to_main">← Back to Main</string>
+    <string name="youtube_settings_title">YouTube Settings</string>
+    <string name="instagram_settings_title">Instagram Settings</string>
+    <string name="set_detox_duration">Set Detox Duration</string>
+    <string name="label_hours">Hours</string>
+    <string name="label_minutes">Minutes</string>
+    <string name="time_separator">:</string>
+    <string name="timer_not_active">Timer Not Active</string>
+    <string name="timer_remaining_format">Time Remaining: %1$02d:%2$02d:%3$02d</string>
+    <string name="strict_mode_title">Strict Mode (Full App Block)</string>
+    <string name="strict_mode_yt_desc">If OFF, blocks only Shorts.</string>
+    <string name="strict_mode_ig_desc">If OFF, blocks only Reels.</string>
+    <string name="start_timer">Start Timer</string>
+    <string name="cancel_timer">Cancel Timer</string>
+    <string name="accessibility_dialog_title">Accessibility Required</string>
+    <string name="accessibility_dialog_message">GemVault requires the Accessibility Service to monitor and block feeds. Please enable it in Settings.</string>
+    <string name="go_to_settings">Go to Settings</string>
+    <string name="device_admin_explanation">GemVault needs Device Admin to prevent uninstallation during strict detox.</string>
+    <string name="device_admin_description">Protects GemVault from being uninstalled while a Strict Mode detox timer is active.</string>
+    <string name="accessibility_service_description">Detects and blocks YouTube Shorts and Instagram Reels while your GemVault detox timer is active.</string>
+    <string name="error_invalid_duration">Please select a duration greater than 0 minutes.</string>
+    <string name="error_device_admin_required">Device Admin is required to start a Strict Mode timer.</string>
+    <string name="widget_focus_streak_desc">Shows today\'s focus progress ring, active streak flame count, and a 1-tap Start Focus button.</string>
+    <string name="widget_usage_summary_desc">Shows today\'s total screen time alongside your Productive vs. Distracting bar.</string>
+</resources>
