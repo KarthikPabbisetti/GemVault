@@ -234,6 +234,20 @@ object DirectBootLockStore {
         saveAll(context, snapshots)
     }
 
+    fun evaluateActiveLocks(
+        context: Context,
+        currentElapsedMs: Long = SystemClock.elapsedRealtime(),
+        nowWallMs: Long = System.currentTimeMillis(),
+        currentBootCount: Int = DetoxTimerManager.getCurrentBootCount(context)
+    ): List<DirectBootLockSnapshot> = synchronized(storeLock) {
+        val existing = loadAllUnlocked(context)
+        if (existing.isEmpty()) return@synchronized emptyList()
+        existing.mapNotNull { lock ->
+            val res = DirectBootLockMath.reconcile(lock, currentElapsedMs, nowWallMs, currentBootCount)
+            if (res.isActive) res.updated else null
+        }
+    }
+
     fun reconcileAll(
         context: Context,
         currentElapsedMs: Long = SystemClock.elapsedRealtime(),
@@ -250,13 +264,13 @@ object DirectBootLockStore {
         active
     }
 
-    fun hasActiveStrictLock(context: Context): Boolean = reconcileAll(context).isNotEmpty()
+    fun hasActiveStrictLock(context: Context): Boolean = evaluateActiveLocks(context).isNotEmpty()
 
     fun isHideHomeScreenActiveInDirectBoot(context: Context): Boolean =
-        reconcileAll(context).any { it.hideHomeScreen }
+        evaluateActiveLocks(context).any { it.hideHomeScreen }
 
     fun isUninstallProtectedInDirectBoot(context: Context): Boolean =
-        reconcileAll(context).any { it.uninstallProtected }
+        evaluateActiveLocks(context).any { it.uninstallProtected }
 
     fun loadAll(context: Context): List<DirectBootLockSnapshot> = synchronized(storeLock) {
         loadAllUnlocked(context)

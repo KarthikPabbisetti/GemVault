@@ -62,7 +62,9 @@ data class ScheduleWindowTrigger(
 object ScheduleTriggerCalculator {
 
     fun isValidTimeRange(startMinuteOfDay: Int, endMinuteOfDay: Int): Boolean =
-        startMinuteOfDay != endMinuteOfDay
+        startMinuteOfDay in 0..1439 &&
+            endMinuteOfDay in 0..1439 &&
+            startMinuteOfDay != endMinuteOfDay
 
     fun computeUpcomingWindow(
         schedule: ScheduleEntity,
@@ -103,9 +105,12 @@ object ScheduleTriggerCalculator {
         val wrapsMidnight = schedule.endMinuteOfDay <= schedule.startMinuteOfDay
 
         if (schedule.type == ScheduleType.ONE_TIME) {
-            val targetDate = schedule.oneTimeDateKey
-                ?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-                ?: searchFrom.toLocalDate()
+            val dateKey = schedule.oneTimeDateKey
+            val targetDate = if (dateKey != null) {
+                runCatching { LocalDate.parse(dateKey) }.getOrNull() ?: return null
+            } else {
+                searchFrom.toLocalDate()
+            }
             val startDt = LocalDateTime.of(targetDate, startTime)
             val endDt = LocalDateTime.of(if (wrapsMidnight) targetDate.plusDays(1) else targetDate, endTime)
             val startMs = startDt.atZone(zone).toInstant().toEpochMilli()
@@ -137,6 +142,13 @@ object ScheduleTriggerCalculator {
         }
         return null
     }
+}
+
+internal fun activeRemainingMs(window: ScheduleWindowTrigger?, nowMs: Long): Long? {
+    if (window == null) return null
+    if (window.startEpochMs >= window.endEpochMs) return null
+    if (nowMs < window.startEpochMs || nowMs >= window.endEpochMs) return null
+    return window.endEpochMs - nowMs
 }
 
 /**
@@ -182,7 +194,7 @@ object ScheduleAlarmManager {
             if (!schedule.isEnabled) continue
 
             val window = ScheduleTriggerCalculator.computeUpcomingWindow(schedule, nowDt) ?: continue
-            if (window.startEpochMs > nowMs + 1_000L) {
+            if (window.startEpochMs > nowMs) {
                 armAlarmSafe(
                     context = appContext,
                     am = am,
@@ -194,7 +206,7 @@ object ScheduleAlarmManager {
                     triggerAtMs = window.startEpochMs
                 )
             }
-            if (window.endEpochMs > nowMs + 1_000L) {
+            if (window.endEpochMs > nowMs) {
                 armAlarmSafe(
                     context = appContext,
                     am = am,
@@ -374,23 +386,27 @@ object ScheduleAlarmManager {
                 val needsLock = schedule.isStrict
                 if (needsLock) {
                     val window = ScheduleTriggerCalculator.computeUpcomingWindow(schedule, now)
-                    val remaining = ((window?.endEpochMs ?: (nowMs + 3_600_000L)) - nowMs)
-                        .coerceAtLeast(60_000L)
-                    val lock = StrictLockStateEntity(
-                        lockId = lockId,
-                        sourceType = "SCHEDULE",
-                        sourceId = schedule.id.toString(),
-                        startWallMs = nowMs,
-                        startElapsedRealtimeMs = nowElapsed,
-                        durationMs = remaining,
-                        bootCountAtStart = bootCount,
-                        hideHomeScreen = false,
-                        uninstallProtected = schedule.isStrict,
-                        blockSplitScreen = schedule.isStrict,
-                        blockFloatingWindow = schedule.isStrict
-                    )
-                    db.strictLockStateDao().upsert(lock)
-                    DirectBootLockStore.upsertLock(appContext, lock, nowElapsed, nowMs)
+                    val remainingMs = activeRemainingMs(window, nowMs)
+                    if (remainingMs == null) {
+                        db.strictLockStateDao().deleteById(lockId)
+                        DirectBootLockStore.removeLock(appContext, lockId)
+                    } else {
+                        val lock = StrictLockStateEntity(
+                            lockId = lockId,
+                            sourceType = "SCHEDULE",
+                            sourceId = schedule.id.toString(),
+                            startWallMs = nowMs,
+                            startElapsedRealtimeMs = nowElapsed,
+                            durationMs = remainingMs,
+                            bootCountAtStart = bootCount,
+                            hideHomeScreen = false,
+                            uninstallProtected = schedule.isStrict,
+                            blockSplitScreen = schedule.isStrict,
+                            blockFloatingWindow = schedule.isStrict
+                        )
+                        db.strictLockStateDao().upsert(lock)
+                        DirectBootLockStore.upsertLock(appContext, lock, nowElapsed, nowMs)
+                    }
                 } else {
                     db.strictLockStateDao().deleteById(lockId)
                     DirectBootLockStore.removeLock(appContext, lockId)

@@ -5,7 +5,6 @@ import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.os.SystemClock
-import android.os.UserManager
 import com.example.gemvault.AppDeviceAdminReceiver
 import com.example.gemvault.DetoxTimerManager
 import com.example.gemvault.ExternalDetectionRules
@@ -14,6 +13,7 @@ import com.example.gemvault.data.local.DirectBootLockStore
 import com.example.gemvault.data.local.GemVaultDatabase
 import com.example.gemvault.data.local.StreakCalculator
 import com.example.gemvault.data.local.UserPreferencesRepository
+import com.example.gemvault.data.local.UserStorageAvailability
 import com.example.gemvault.data.usage.AppCategoryClassifier
 import com.example.gemvault.scheduler.ScheduleAlarmManager
 import com.example.gemvault.service.FocusChimePlayer
@@ -75,10 +75,8 @@ class FocusEngineCoordinator private constructor(context: Context) {
         }
     }
 
-    private fun isDeviceUnlocked(): Boolean {
-        val userManager = appContext.getSystemService(Context.USER_SERVICE) as? UserManager
-        return userManager?.isUserUnlocked != false
-    }
+    private fun isDeviceUnlocked(): Boolean =
+        UserStorageAvailability.isCredentialStorageAvailable(appContext)
 
     fun ensureUnlockedRestored() {
         if (!isDeviceUnlocked()) return
@@ -764,21 +762,33 @@ class FocusEngineCoordinator private constructor(context: Context) {
         val nowWall = System.currentTimeMillis()
         val bootCount = DetoxTimerManager.getCurrentBootCount(appContext)
 
+        val reconciledClock = FocusSessionEngine.reconcileClock(current.clockState, nowElapsed, bootCount)
+        val rawLivePhaseElapsed = FocusSessionEngine.computePhaseElapsedMs(reconciledClock, nowElapsed, bootCount)
+        val livePhaseElapsed = computeClampedPhaseElapsed(current, rawLivePhaseElapsed)
+        val deltaSinceLastTick = if (!current.isBreakActive && !current.isPaused) {
+            (livePhaseElapsed - current.phaseElapsedMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val liveTotalFocusElapsed = current.totalFocusElapsedMs + deltaSinceLastTick
+
         val unpauseForStrict = safeUltra.strictMode && current.isPaused
         val nextClock = if (unpauseForStrict) {
-            current.clockState.copy(
+            reconciledClock.copy(
                 phaseStartElapsedMs = nowElapsed,
-                accumulatedPhaseElapsedMs = current.phaseElapsedMs,
+                accumulatedPhaseElapsedMs = livePhaseElapsed,
                 bootCountAtStart = bootCount,
                 lastCheckpointElapsedMs = nowElapsed,
                 isPaused = false
             )
         } else {
-            current.clockState
+            reconciledClock.copy(lastCheckpointElapsedMs = nowElapsed)
         }
 
         val updated = current.copy(
             isPaused = if (unpauseForStrict) false else current.isPaused,
+            phaseElapsedMs = livePhaseElapsed,
+            totalFocusElapsedMs = liveTotalFocusElapsed,
             config = current.config.copy(
                 blockedPackages = nextBlocked,
                 allowedStudyPackages = nextAllowedStudy,
@@ -786,17 +796,39 @@ class FocusEngineCoordinator private constructor(context: Context) {
             ),
             clockState = nextClock
         )
+        val remainingMs = computeTotalEstimatedRemainingMs(
+            state = updated,
+            minDurationMs = 0L,
+            rawPhaseElapsedOverride = rawLivePhaseElapsed
+        )
+        if (current.config.mode != FocusMode.STOPWATCH &&
+            !current.isBreakActive &&
+            remainingMs <= 0L
+        ) {
+            val completedRounds = if (current.config.mode == FocusMode.POMODORO &&
+                current.pomodoroPhase == PomodoroPhase.FOCUS &&
+                current.currentRound >= current.config.pomodoroTotalRounds
+            ) {
+                maxOf(current.completedFocusRounds, current.config.pomodoroTotalRounds)
+            } else {
+                current.completedFocusRounds
+            }
+            finishLocked(
+                updated.copy(completedFocusRounds = completedRounds),
+                completedNaturally = true
+            )
+            return null
+        }
+
         _runtimeState.value = updated
         withContext(Dispatchers.IO) {
             checkpointStore.save(updated)
             lastCheckpointSaveElapsedMs = nowElapsed
 
-            val remainingMs = computeTotalEstimatedRemainingMs(updated)
-
             val needsLockEntity = safeUltra.strictMode ||
                 safeUltra.uninstallProtection ||
                 safeUltra.blockHomeScreen
-            if (needsLockEntity) {
+            if (needsLockEntity && remainingMs > 0L) {
                 val lockEntity = StrictLockStateEntity(
                     lockId = STRICT_LOCK_ID,
                     sourceType = "FOCUS_SESSION",
@@ -827,12 +859,15 @@ class FocusEngineCoordinator private constructor(context: Context) {
             }
 
             if (safeUltra.youtubeStudyMode != prevUltra.youtubeStudyMode) {
-                syncYoutubeDetoxTimerForFocus(
-                    enable = safeUltra.youtubeStudyMode,
-                    durationMs = if (updated.phaseTargetMs > 0L) remainingMs else 4 * 3_600_000L,
-                    nowElapsed = nowElapsed,
-                    bootCount = bootCount
-                )
+                val ytDurationMs = if (updated.phaseTargetMs > 0L) remainingMs else 4 * 3_600_000L
+                if (!safeUltra.youtubeStudyMode || ytDurationMs > 0L) {
+                    syncYoutubeDetoxTimerForFocus(
+                        enable = safeUltra.youtubeStudyMode,
+                        durationMs = ytDurationMs,
+                        nowElapsed = nowElapsed,
+                        bootCount = bootCount
+                    )
+                }
             }
 
             db.focusSessionDao().getById(updated.sessionId)?.let { entity ->
@@ -990,15 +1025,21 @@ class FocusEngineCoordinator private constructor(context: Context) {
     private fun computeClampedPhaseElapsed(state: FocusRuntimeState, rawElapsed: Long): Long =
         if (state.phaseTargetMs > 0L) minOf(rawElapsed, state.phaseTargetMs) else rawElapsed
 
-    private fun computeTotalEstimatedRemainingMs(state: FocusRuntimeState): Long {
+    private fun computeTotalEstimatedRemainingMs(
+        state: FocusRuntimeState,
+        minDurationMs: Long = 60_000L,
+        rawPhaseElapsedOverride: Long? = null
+    ): Long {
         if (state.config.mode == FocusMode.STOPWATCH && !state.isOnManualBreak) {
             return 24 * 3_600_000L
         }
-        val currentRemaining = (state.phaseTargetMs - state.phaseElapsedMs).coerceAtLeast(0L)
+        val effectiveElapsed = rawPhaseElapsedOverride ?: state.phaseElapsedMs
+        val currentRemaining = (state.phaseTargetMs - effectiveElapsed).coerceAtLeast(0L)
         if (state.config.mode != FocusMode.POMODORO) {
-            return currentRemaining.coerceAtLeast(60_000L)
+            return if (minDurationMs > 0L) currentRemaining.coerceAtLeast(minDurationMs) else currentRemaining
         }
         var total = currentRemaining
+        var overshoot = (effectiveElapsed - state.phaseTargetMs).coerceAtLeast(0L)
         var round = state.currentRound
         var phase = state.pomodoroPhase
         val maxIterations = state.config.pomodoroTotalRounds.coerceAtLeast(1) * 2 + 2
@@ -1006,13 +1047,15 @@ class FocusEngineCoordinator private constructor(context: Context) {
             when (val next = FocusSessionEngine.stepPomodoroTransition(round, phase, state.config)) {
                 is PomodoroTransitionResult.SessionCompleted -> break
                 is PomodoroTransitionResult.NextPhase -> {
-                    total += next.nextTargetMs
+                    val phaseRemaining = (next.nextTargetMs - overshoot).coerceAtLeast(0L)
+                    overshoot = (overshoot - next.nextTargetMs).coerceAtLeast(0L)
+                    total += phaseRemaining
                     round = next.nextRound
                     phase = next.nextPhase
                 }
             }
         }
-        return total.coerceAtLeast(60_000L)
+        return if (minDurationMs > 0L) total.coerceAtLeast(minDurationMs) else total
     }
 
     private fun syncYoutubeDetoxTimerForFocus(

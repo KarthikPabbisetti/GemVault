@@ -4,7 +4,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
-import android.os.UserManager
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
@@ -16,6 +15,7 @@ import com.example.gemvault.data.local.DirectBootLockMath
 import com.example.gemvault.data.local.DirectBootLockSnapshot
 import com.example.gemvault.data.local.DirectBootLockStore
 import com.example.gemvault.data.local.GemVaultDatabase
+import com.example.gemvault.data.local.UserStorageAvailability
 import com.example.gemvault.data.local.entity.StrictLockStateEntity
 import com.example.gemvault.scheduler.ScheduleAlarmManager
 import com.example.gemvault.scheduler.ServiceHealthWatchdog
@@ -44,16 +44,14 @@ class BootPersistenceReceiver : BroadcastReceiver() {
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED -> {
                 DirectBootLockStore.reconcileAll(appContext)
-                val userManager = appContext.getSystemService(Context.USER_SERVICE) as? UserManager
-                if (userManager?.isUserUnlocked != false) {
+                if (UserStorageAvailability.isCredentialStorageAvailable(appContext)) {
                     reconcileDetoxPrefs(appContext)
                     enqueueReconciliationWork(appContext, reinstalledPackage = null)
                 }
             }
             Intent.ACTION_PACKAGE_ADDED -> {
                 val pkg = intent.data?.schemeSpecificPart?.takeIf { it.isNotBlank() } ?: return
-                val userManager = appContext.getSystemService(Context.USER_SERVICE) as? UserManager
-                if (userManager?.isUserUnlocked != false) {
+                if (UserStorageAvailability.isCredentialStorageAvailable(appContext)) {
                     enqueueReconciliationWork(appContext, reinstalledPackage = pkg)
                 }
             }
@@ -113,6 +111,9 @@ internal suspend fun reconcileStrictLockStores(
     currentBootCount: Int = DetoxTimerManager.getCurrentBootCount(context)
 ) {
     val appContext = context.applicationContext
+    if (!UserStorageAvailability.isCredentialStorageAvailable(appContext)) {
+        return
+    }
     val db = GemVaultDatabase.getInstance(appContext)
     val activeDirectBootLocks = DirectBootLockStore.reconcileAll(
         appContext,
@@ -192,6 +193,9 @@ class BootReconciliationWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        if (!UserStorageAvailability.isCredentialStorageAvailable(applicationContext)) {
+            return Result.retry()
+        }
         val db = GemVaultDatabase.getInstance(applicationContext)
         reconcileStrictLockStores(applicationContext)
 
