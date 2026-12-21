@@ -127,6 +127,11 @@ class ShortsBlockerService : AccessibilityService() {
     private var cachedImePackages: Set<String> = emptySet()
     private var imeCacheTimestampMs: Long = 0L
 
+    @Volatile
+    private var lastPausedStudySurfaceKey: String? = null
+
+    private var softBackRecheckRunnable: Runnable? = null
+
     private val verificationRunnables = ConcurrentHashMap<ShortFormPlatform, Runnable>()
     private val lastScrollYByPackage = ConcurrentHashMap<String, Int>()
     private val scheduleReconcileInFlight = AtomicBoolean(false)
@@ -215,10 +220,34 @@ class ShortsBlockerService : AccessibilityService() {
         if (::workerHandler.isInitialized) {
             workerHandler.removeCallbacks(coalescedInspectRunnable)
             verificationRunnables.values.forEach { workerHandler.removeCallbacks(it) }
+            softBackRecheckRunnable?.let { workerHandler.removeCallbacks(it) }
         }
+        softBackRecheckRunnable = null
         verificationRunnables.clear()
         antiTripleTap.reset()
         mainHandler.removeCallbacksAndMessages(null)
+    }
+
+    private fun cancelSoftBackRecheck() {
+        softBackRecheckRunnable?.let {
+            if (::workerHandler.isInitialized) {
+                workerHandler.removeCallbacks(it)
+            }
+        }
+        softBackRecheckRunnable = null
+    }
+
+    private fun scheduleSoftBackRecheck(targetPackage: String, delayMs: Long) {
+        if (!::workerHandler.isInitialized) return
+        cancelSoftBackRecheck()
+        val runnable = Runnable {
+            softBackRecheckRunnable = null
+            if (currentForegroundPackage == targetPackage) {
+                runInspection(targetPackage, isVerticalScroll = false, windowsChanged = false)
+            }
+        }
+        softBackRecheckRunnable = runnable
+        workerHandler.postDelayed(runnable, delayMs.coerceAtLeast(50L))
     }
 
     private fun resetAntiTripleTapPlatform(platform: ShortFormPlatform) {
@@ -346,6 +375,9 @@ class ShortsBlockerService : AccessibilityService() {
             }
             if (oldPkg in rules.youtubePackages && newPkg !in rules.youtubePackages) {
                 YouTubeStudyModeEngine.resetWatchSession()
+                lastPausedStudySurfaceKey = null
+                cancelSoftBackRecheck()
+                AppBlockerInterceptor.resetStudySoftBackState()
             }
             patternBreakForPackage(oldPkg)?.let {
                 patternBreakTracker.reset(it)
@@ -671,12 +703,17 @@ class ShortsBlockerService : AccessibilityService() {
                 } else {
                     ytShortRule?.blockMode ?: ShortFormBlockMode.STRICT_BLOCK
                 }
+                val isStudyModeSoftShortBlock = studyModeEnabled && !isYtDetoxStrict
+                if (isStudyModeSoftShortBlock) {
+                    YouTubeStudyModeEngine.resetWatchSession()
+                }
                 handleShortFormHit(
                     platform = ShortFormPlatform.YT_SHORTS,
                     targetPackage = activePackage,
                     mode = effectiveMode,
                     isVerticalScroll = isVerticalScroll,
-                    rules = rules
+                    rules = rules,
+                    pauseMediaOnBack = isStudyModeSoftShortBlock
                 )
                 return
             } else {
@@ -694,6 +731,22 @@ class ShortsBlockerService : AccessibilityService() {
                         nowElapsedMs = currentElapsed
                     )) {
                         is YouTubeStudyDecision.BlockedNonStudyChannel -> {
+                            val surfaceKey = YouTubeStudyModeEngine.surfaceKeyFor(activePackage, decision)
+                            val graceLeftMs = AppBlockerInterceptor.remainingStudySoftBackGraceMs(
+                                surfaceKey = surfaceKey,
+                                nowElapsedMs = currentElapsed
+                            )
+                            if (graceLeftMs > 0L) {
+                                if (showingPart4OverlayPackage == activePackage) {
+                                    showingPart4OverlayPackage = null
+                                }
+                                scheduleSoftBackRecheck(activePackage, graceLeftMs)
+                                return
+                            }
+                            if (lastPausedStudySurfaceKey != surfaceKey) {
+                                lastPausedStudySurfaceKey = surfaceKey
+                                BlockOverlayController.pauseMediaPlayback(applicationContext)
+                            }
                             showingPart4OverlayPackage = activePackage
                             AppBlockerInterceptor.showCustomCalmHardBlock(
                                 context = applicationContext,
@@ -701,11 +754,28 @@ class ShortsBlockerService : AccessibilityService() {
                                 appName = "YouTube",
                                 titleOverride = "YouTube is blocked during focus",
                                 subtitleOverride = "\"${decision.channelName}\" is not in Approved Study Channels",
-                                showYouTubeStudyPrompt = true
+                                showYouTubeStudyPrompt = true,
+                                softBackExit = !isYtDetoxStrict,
+                                softBackSurfaceKey = surfaceKey,
+                                softBackPauseMedia = true,
+                                stayActionLabel = if (!isYtDetoxStrict) "Go Back" else null
                             )
                             return
                         }
                         YouTubeStudyDecision.BlockedHomeFeed -> {
+                            val surfaceKey = YouTubeStudyModeEngine.surfaceKeyFor(activePackage, decision)
+                            val graceLeftMs = AppBlockerInterceptor.remainingStudySoftBackGraceMs(
+                                surfaceKey = surfaceKey,
+                                nowElapsedMs = currentElapsed
+                            )
+                            if (graceLeftMs > 0L) {
+                                if (showingPart4OverlayPackage == activePackage) {
+                                    showingPart4OverlayPackage = null
+                                }
+                                scheduleSoftBackRecheck(activePackage, graceLeftMs)
+                                return
+                            }
+                            lastPausedStudySurfaceKey = null
                             showingPart4OverlayPackage = activePackage
                             AppBlockerInterceptor.showCustomCalmHardBlock(
                                 context = applicationContext,
@@ -713,24 +783,42 @@ class ShortsBlockerService : AccessibilityService() {
                                 appName = "YouTube",
                                 titleOverride = "YouTube Home feed is blocked",
                                 subtitleOverride = "Use Search or watch an Approved Study Channel",
-                                showYouTubeStudyPrompt = true
+                                showYouTubeStudyPrompt = true,
+                                softBackExit = !isYtDetoxStrict,
+                                softBackSurfaceKey = surfaceKey,
+                                softBackPauseMedia = false,
+                                stayActionLabel = if (!isYtDetoxStrict) "Go Back" else null
                             )
                             return
                         }
                         YouTubeStudyDecision.Allowed -> {
+                            cancelSoftBackRecheck()
+                            lastPausedStudySurfaceKey = null
+                            AppBlockerInterceptor.resetStudySoftBackState()
                             if (showingPart4OverlayPackage == activePackage) {
                                 showingPart4OverlayPackage = null
                                 AppBlockerInterceptor.dismissOverlay(applicationContext)
                             }
                         }
                     }
-                } else if (showingPart4OverlayPackage == activePackage) {
+                } else {
+                    cancelSoftBackRecheck()
+                    lastPausedStudySurfaceKey = null
+                    YouTubeStudyModeEngine.resetWatchSession()
+                    if (showingPart4OverlayPackage == activePackage) {
+                        showingPart4OverlayPackage = null
+                        AppBlockerInterceptor.dismissOverlay(applicationContext)
+                    }
+                }
+            } else {
+                cancelSoftBackRecheck()
+                lastPausedStudySurfaceKey = null
+                YouTubeStudyModeEngine.resetWatchSession()
+                AppBlockerInterceptor.resetStudySoftBackState()
+                if (showingPart4OverlayPackage == activePackage) {
                     showingPart4OverlayPackage = null
                     AppBlockerInterceptor.dismissOverlay(applicationContext)
                 }
-            } else if (showingPart4OverlayPackage == activePackage) {
-                showingPart4OverlayPackage = null
-                AppBlockerInterceptor.dismissOverlay(applicationContext)
             }
         }
 
@@ -881,7 +969,8 @@ class ShortsBlockerService : AccessibilityService() {
         targetPackage: String,
         mode: ShortFormBlockMode,
         isVerticalScroll: Boolean,
-        rules: ExternalDetectionRules
+        rules: ExternalDetectionRules,
+        pauseMediaOnBack: Boolean = false
     ) {
         val nowElapsed = SystemClock.elapsedRealtime()
         if (mode == ShortFormBlockMode.PATTERN_BREAK) {
@@ -896,6 +985,9 @@ class ShortsBlockerService : AccessibilityService() {
                 return
             }
             // Show brief pattern-break prompt right after exiting the swiped next video.
+            if (pauseMediaOnBack) {
+                BlockOverlayController.pauseMediaPlayback(applicationContext)
+            }
             performGlobalAction(GLOBAL_ACTION_BACK)
             TransientShieldOverlay.showFullScreenShield(
                 context = applicationContext,
@@ -908,22 +1000,35 @@ class ShortsBlockerService : AccessibilityService() {
         }
 
         val decision = antiTripleTap.onShortsDetected(platform, nowElapsed)
-        executeEscalationDecision(platform, targetPackage, decision, rules)
+        executeEscalationDecision(platform, targetPackage, decision, rules, pauseMediaOnBack)
     }
 
     private fun executeEscalationDecision(
         platform: ShortFormPlatform,
         targetPackage: String,
         decision: com.example.gemvault.blocker.EscalationDecision,
-        rules: ExternalDetectionRules
+        rules: ExternalDetectionRules,
+        pauseMediaOnBack: Boolean = false
     ) {
         when (decision.action) {
             EscalationAction.DO_NOTHING -> Unit
             EscalationAction.DISPATCH_BACK_AND_SCHEDULE_CHECK -> {
+                if (pauseMediaOnBack) {
+                    BlockOverlayController.pauseMediaPlayback(applicationContext)
+                }
                 performGlobalAction(GLOBAL_ACTION_BACK)
-                scheduleVerificationCheck(platform, targetPackage, decision.verificationDelayMs, rules)
+                scheduleVerificationCheck(
+                    platform,
+                    targetPackage,
+                    decision.verificationDelayMs,
+                    rules,
+                    pauseMediaOnBack
+                )
             }
             EscalationAction.ESCALATE_SHIELD_AND_HOME -> {
+                if (pauseMediaOnBack) {
+                    BlockOverlayController.pauseMediaPlayback(applicationContext)
+                }
                 TransientShieldOverlay.showFullScreenShield(
                     context = applicationContext,
                     title = "${platform.displayName} blocked",
@@ -940,7 +1045,8 @@ class ShortsBlockerService : AccessibilityService() {
         platform: ShortFormPlatform,
         targetPackage: String,
         delayMs: Long,
-        rules: ExternalDetectionRules
+        rules: ExternalDetectionRules,
+        pauseMediaOnBack: Boolean = false
     ) {
         verificationRunnables.remove(platform)?.let { workerHandler.removeCallbacks(it) }
         val runnable = Runnable {
@@ -956,7 +1062,7 @@ class ShortsBlockerService : AccessibilityService() {
                 stillDetected = stillInside,
                 nowElapsedMs = SystemClock.elapsedRealtime()
             )
-            executeEscalationDecision(platform, targetPackage, nextDecision, rules)
+            executeEscalationDecision(platform, targetPackage, nextDecision, rules, pauseMediaOnBack)
         }
         verificationRunnables[platform] = runnable
         workerHandler.postDelayed(runnable, delayMs)

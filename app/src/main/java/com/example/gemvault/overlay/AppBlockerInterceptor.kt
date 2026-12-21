@@ -7,6 +7,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import com.example.gemvault.blocker.BlockerEngineCoordinator
+import com.example.gemvault.blocker.StudyModeExitAction
+import com.example.gemvault.blocker.StudyModeSoftBackTracker
+import com.example.gemvault.blocker.YouTubeStudyModeEngine
 import com.example.gemvault.data.local.GemVaultDatabase
 import com.example.gemvault.data.local.UserPreferencesRepository
 import com.example.gemvault.data.local.entity.AppLimitEntity
@@ -36,6 +39,7 @@ object AppBlockerInterceptor {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val studySoftBackTracker = StudyModeSoftBackTracker()
 
     private val mindfulPassUntilElapsedMs = ConcurrentHashMap<String, Long>()
     private val emergencyPassUntilElapsedMs = ConcurrentHashMap<String, Long>()
@@ -114,9 +118,49 @@ object AppBlockerInterceptor {
                             emergencyPassInFlight.remove(inflightKey)
                         }
                     }
+                },
+                onSoftBackExit = { payload ->
+                    executeStudyModeSoftBack(
+                        context = context.applicationContext,
+                        surfaceKey = payload.softBackSurfaceKey,
+                        pauseMedia = payload.softBackPauseMedia
+                    )
                 }
             ).also { controller = it }
         }
+    }
+
+    internal fun executeStudyModeSoftBack(
+        context: Context,
+        surfaceKey: String,
+        pauseMedia: Boolean = true,
+        nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+        tracker: StudyModeSoftBackTracker = studySoftBackTracker,
+        resetStudySession: () -> Unit = { YouTubeStudyModeEngine.resetWatchSession() },
+        dispatchAction: (StudyModeExitAction, Boolean) -> StudyModeExitAction = { action, shouldPause ->
+            BlockOverlayController.performSoftBackOrHome(
+                context = context.applicationContext,
+                action = action,
+                pauseMedia = shouldPause
+            )
+        }
+    ): StudyModeExitAction {
+        resetStudySession()
+        val planned = tracker.nextAction(surfaceKey, nowElapsedMs)
+        val executed = dispatchAction(planned, pauseMedia)
+        if (executed == StudyModeExitAction.BACK_AND_PAUSE) {
+            tracker.recordGraceWindow(surfaceKey, nowElapsedMs)
+        }
+        return executed
+    }
+
+    fun remainingStudySoftBackGraceMs(
+        surfaceKey: String,
+        nowElapsedMs: Long = SystemClock.elapsedRealtime()
+    ): Long = studySoftBackTracker.remainingGraceMs(surfaceKey, nowElapsedMs)
+
+    fun resetStudySoftBackState() {
+        studySoftBackTracker.reset()
     }
 
     fun isOverlayShowing(): Boolean = controller?.isShowing == true
@@ -128,6 +172,7 @@ object AppBlockerInterceptor {
         val appContext = context.applicationContext
         lastForegroundPackage = appContext.packageName
         lastHardBlockPackage = ""
+        resetStudySoftBackState()
         dismissOverlay(appContext)
     }
 
@@ -137,7 +182,11 @@ object AppBlockerInterceptor {
         appName: String,
         titleOverride: String? = null,
         subtitleOverride: String? = null,
-        showYouTubeStudyPrompt: Boolean = false
+        showYouTubeStudyPrompt: Boolean = false,
+        softBackExit: Boolean = false,
+        softBackSurfaceKey: String = packageName,
+        softBackPauseMedia: Boolean = true,
+        stayActionLabel: String? = null
     ) {
         val appContext = context.applicationContext
         val isFocusActive = FocusEngineCoordinator.getInstance(appContext).runtimeState.value != null
@@ -149,7 +198,11 @@ object AppBlockerInterceptor {
                     isFocusModeBlock = isFocusActive || titleOverride != null,
                     titleOverride = titleOverride,
                     subtitleOverride = subtitleOverride,
-                    showYouTubeStudyPrompt = showYouTubeStudyPrompt
+                    showYouTubeStudyPrompt = showYouTubeStudyPrompt,
+                    softBackExit = softBackExit,
+                    softBackSurfaceKey = softBackSurfaceKey,
+                    softBackPauseMedia = softBackPauseMedia,
+                    stayActionLabel = stayActionLabel
                 )
             )
             lastHardBlockPackage = packageName

@@ -17,9 +17,14 @@ import com.example.gemvault.blocker.MultiWindowGuard
 import com.example.gemvault.blocker.MultiWindowMode
 import com.example.gemvault.blocker.PatternBreakDecision
 import com.example.gemvault.blocker.PatternBreakTracker
+import com.example.gemvault.blocker.StudyModeExitAction
+import com.example.gemvault.blocker.StudyModeSoftBackTracker
 import com.example.gemvault.blocker.YouTubeScreenAnalysis
 import com.example.gemvault.blocker.YouTubeStudyDecision
 import com.example.gemvault.blocker.YouTubeStudyModeEngine
+import com.example.gemvault.overlay.AppBlockerInterceptor
+import com.example.gemvault.overlay.BlockOverlayController
+import com.example.gemvault.overlay.BlockOverlayPayload
 import com.example.gemvault.data.local.GemVaultDatabase
 import com.example.gemvault.data.local.entity.ScheduleEntity
 import com.example.gemvault.data.local.entity.WebsiteRuleEntity
@@ -248,7 +253,8 @@ class Part4BlockersTest {
             )
         )
 
-        // Non-whitelisted channel is blocked immediately and remembered if channel node disappears in fullscreen
+        // Non-whitelisted channel is blocked immediately, and stale block is cleared when channel node disappears
+        // (e.g. fullscreen landscape lecture or Search/Home transition) when whitelist is non-empty.
         val blockedChannel = YouTubeStudyModeEngine.evaluateScreen(
             analysis = nullChannelAnalysis.copy(detectedChannelName = "Random Vlogs"),
             studyModeEnabled = true,
@@ -258,13 +264,49 @@ class Part4BlockersTest {
         )
         assertEquals(YouTubeStudyDecision.BlockedNonStudyChannel("Random Vlogs"), blockedChannel)
         assertEquals(
-            YouTubeStudyDecision.BlockedNonStudyChannel("Random Vlogs"),
+            YouTubeStudyDecision.Allowed,
             YouTubeStudyModeEngine.evaluateScreen(
                 analysis = nullChannelAnalysis,
                 studyModeEnabled = true,
                 blockHomeFeed = true,
                 whitelistedNormalizedKeys = whitelist,
                 nowElapsedMs = 7_000L
+            )
+        )
+
+        // Leaving watch page to Search resets session and stays allowed
+        val blockedAgain = YouTubeStudyModeEngine.evaluateScreen(
+            analysis = nullChannelAnalysis.copy(detectedChannelName = "Random Vlogs"),
+            studyModeEnabled = true,
+            blockHomeFeed = true,
+            whitelistedNormalizedKeys = whitelist,
+            nowElapsedMs = 8_000L
+        )
+        assertEquals(YouTubeStudyDecision.BlockedNonStudyChannel("Random Vlogs"), blockedAgain)
+        assertEquals(
+            YouTubeStudyDecision.Allowed,
+            YouTubeStudyModeEngine.evaluateScreen(
+                analysis = YouTubeScreenAnalysis(
+                    isWatchPage = false,
+                    isHomeTabSelected = false,
+                    isSearchActive = true,
+                    detectedChannelName = null
+                ),
+                studyModeEnabled = true,
+                blockHomeFeed = true,
+                whitelistedNormalizedKeys = whitelist,
+                nowElapsedMs = 8_500L
+            )
+        )
+        // Re-entering fullscreen watch page after Search with null channel stays Allowed
+        assertEquals(
+            YouTubeStudyDecision.Allowed,
+            YouTubeStudyModeEngine.evaluateScreen(
+                analysis = nullChannelAnalysis,
+                studyModeEnabled = true,
+                blockHomeFeed = true,
+                whitelistedNormalizedKeys = whitelist,
+                nowElapsedMs = 9_000L
             )
         )
 
@@ -655,5 +697,146 @@ class Part4BlockersTest {
             BrowserBlockerEngine.extractBrowserUrl(rootFallback, "com.android.chrome", rules)
         )
         rootFallback.recycle()
+    }
+
+    @Test
+    fun youtubeStudyMode_softBackRoutesToBackAndPause_onlyFallsBackToHomeWhenStuck_andStrictModeUnchanged() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tracker = StudyModeSoftBackTracker(maxBackAttemptsBeforeHome = 2, resetWindowMs = 10_000L)
+        val surfaceKey = YouTubeStudyModeEngine.surfaceKeyFor(
+            ShortsDetectionRules.YOUTUBE_PACKAGE,
+            YouTubeStudyDecision.BlockedNonStudyChannel("Random Vlogs")
+        )
+
+        var pauseCount = 0
+        var backCount = 0
+        var homeCount = 0
+        var resetCount = 0
+
+        val execAction: (StudyModeExitAction, Boolean) -> StudyModeExitAction = { planned, pauseMedia ->
+            BlockOverlayController.performSoftBackOrHome(
+                context = context,
+                action = planned,
+                pauseMedia = pauseMedia,
+                performPause = { pauseCount++ },
+                performBack = {
+                    backCount++
+                    true
+                },
+                performHome = { homeCount++ }
+            )
+        }
+
+        // Attempt 1 & 2 on the same blocked surface step back inside YouTube + pause media
+        val first = AppBlockerInterceptor.executeStudyModeSoftBack(
+            context = context,
+            surfaceKey = surfaceKey,
+            pauseMedia = true,
+            nowElapsedMs = 1_000L,
+            tracker = tracker,
+            resetStudySession = { resetCount++ },
+            dispatchAction = execAction
+        )
+        assertEquals(StudyModeExitAction.BACK_AND_PAUSE, first)
+        assertEquals(1, pauseCount)
+        assertEquals(1, backCount)
+        assertEquals(0, homeCount)
+        assertEquals(1, resetCount)
+        assertTrue(tracker.isInGraceWindow(surfaceKey, 1_200L))
+        assertFalse(tracker.isInGraceWindow(surfaceKey, 1_700L))
+
+        val second = AppBlockerInterceptor.executeStudyModeSoftBack(
+            context = context,
+            surfaceKey = surfaceKey,
+            pauseMedia = true,
+            nowElapsedMs = 2_000L,
+            tracker = tracker,
+            resetStudySession = { resetCount++ },
+            dispatchAction = execAction
+        )
+        assertEquals(StudyModeExitAction.BACK_AND_PAUSE, second)
+        assertEquals(2, pauseCount)
+        assertEquals(2, backCount)
+        assertEquals(0, homeCount)
+
+        // Attempt 3 still stuck on same blocked surface falls back to HOME
+        val third = AppBlockerInterceptor.executeStudyModeSoftBack(
+            context = context,
+            surfaceKey = surfaceKey,
+            pauseMedia = true,
+            nowElapsedMs = 3_000L,
+            tracker = tracker,
+            resetStudySession = { resetCount++ },
+            dispatchAction = execAction
+        )
+        assertEquals(StudyModeExitAction.FALLBACK_HOME, third)
+        assertEquals(2, pauseCount)
+        assertEquals(2, backCount)
+        assertEquals(1, homeCount)
+
+        // Different blocked surface starts fresh with BACK_AND_PAUSE
+        val otherSurface = YouTubeStudyModeEngine.surfaceKeyFor(
+            ShortsDetectionRules.YOUTUBE_PACKAGE,
+            YouTubeStudyDecision.BlockedNonStudyChannel("Gaming Live")
+        )
+        val fresh = AppBlockerInterceptor.executeStudyModeSoftBack(
+            context = context,
+            surfaceKey = otherSurface,
+            pauseMedia = true,
+            nowElapsedMs = 3_500L,
+            tracker = tracker,
+            resetStudySession = { resetCount++ },
+            dispatchAction = execAction
+        )
+        assertEquals(StudyModeExitAction.BACK_AND_PAUSE, fresh)
+        assertEquals(3, backCount)
+        assertEquals(1, homeCount)
+
+        // Failed performBack() safely falls back to HOME
+        val fallbackOnNoService = BlockOverlayController.performSoftBackOrHome(
+            context = context,
+            action = StudyModeExitAction.BACK_AND_PAUSE,
+            pauseMedia = true,
+            performPause = { pauseCount++ },
+            performBack = { false },
+            performHome = { homeCount++ }
+        )
+        assertEquals(StudyModeExitAction.FALLBACK_HOME, fallbackOnNoService)
+        assertEquals(2, homeCount)
+
+        // Strict Mode / whole-app hard blocks default to softBackExit = false (Home ejection unchanged)
+        val strictPayload = BlockOverlayPayload.CalmHardBlock(
+            packageName = ShortsDetectionRules.YOUTUBE_PACKAGE,
+            appName = "YouTube",
+            isFocusModeBlock = true
+        )
+        assertFalse(strictPayload.softBackExit)
+
+        var softBackInvoked = false
+        var strictHomeInvoked = false
+        val controller = BlockOverlayController(
+            context = context,
+            onStayInFocus = { strictHomeInvoked = true },
+            onContinueMindfulPass = {},
+            onOpenYouTubeStudySettings = {},
+            onSoftBackExit = { softBackInvoked = true }
+        )
+        val studyPayload = strictPayload.copy(
+            softBackExit = true,
+            softBackSurfaceKey = surfaceKey,
+            stayActionLabel = "Go Back"
+        )
+        // Strict hard block vs soft-back Study Mode payload routing
+        assertTrue(studyPayload.softBackExit)
+        assertFalse(controller.isShowingHardBlockForPackage(ShortsDetectionRules.YOUTUBE_PACKAGE))
+
+        controller.dispatchExitForPayload(studyPayload)
+        assertTrue(softBackInvoked)
+        assertFalse(strictHomeInvoked)
+
+        softBackInvoked = false
+        controller.dispatchExitForPayload(strictPayload)
+        assertFalse(softBackInvoked)
+        assertTrue(strictHomeInvoked)
     }
 }
