@@ -739,7 +739,7 @@ class GemVaultViewModel(application: Application) : AndroidViewModel(application
             val sanitizedConfig = sanitizeSessionConfigForUltraFocus(
                 config.copy(allowedStudyPackages = effectiveAllowedStudy)
             )
-            focusCoordinator.startSession(sanitizedConfig)
+            focusCoordinator.startSessionOrNull(sanitizedConfig) ?: return@launch
             FocusEngineService.startOrSync(appContext)
             if (prefs.selectedAudioId != AmbientTrack.NONE.id) {
                 AmbientAudioService.playTrack(appContext, prefs.selectedAudioId, prefs.ambientAudioVolume)
