@@ -131,7 +131,8 @@ class AuditRegressionFixesTest {
         )
         val encoded = ScheduleExtraPolicy.encodeMap(originalPolicies)
         val decoded = ScheduleExtraPolicy.decodeMap(encoded)
-        assertEquals(originalPolicies, decoded)
+        val expectedNormalized = originalPolicies.mapValues { (_, p) -> p.copy(blockHomeScreen = false) }
+        assertEquals(expectedNormalized, decoded)
     }
 
     @Test
@@ -238,7 +239,7 @@ class AuditRegressionFixesTest {
                 coordinator.stopSession(completedNaturally = false)
             }
             DetoxTimerManager.cancelTimer(detoxStorage, DetoxTimerManager.Platform.YOUTUBE)
-            DirectBootLockStore.replaceAllFromEntities(context, emptyList(), SystemClock.elapsedRealtime(), System.currentTimeMillis())
+            DirectBootLockStore.clearForTest(context)
 
             // 1) Pre-existing user-started YouTube Detox timer must stay active when Focus stop occurs.
             DetoxTimerManager.startTimer(
@@ -314,7 +315,7 @@ class AuditRegressionFixesTest {
                 coordinator.stopSession(completedNaturally = true)
             }
             DetoxTimerManager.cancelTimer(detoxStorage, DetoxTimerManager.Platform.YOUTUBE)
-            DirectBootLockStore.replaceAllFromEntities(context, emptyList(), SystemClock.elapsedRealtime(), System.currentTimeMillis())
+            DirectBootLockStore.clearForTest(context)
         }
     }
 
@@ -421,7 +422,7 @@ class AuditRegressionFixesTest {
             // MultiWindowGuard case-insensitive target detection
             assertTrue(MultiWindowGuard.isProtectedTargetPackage("com.Google.Android.YouTube"))
         } finally {
-            DirectBootLockStore.replaceAllFromEntities(context, emptyList(), SystemClock.elapsedRealtime(), System.currentTimeMillis())
+            DirectBootLockStore.clearForTest(context)
             db.shortFormRuleDao().setEnabled(ShortFormPlatform.YT_SHORTS, false)
             db.shortFormRuleDao().setEnabled(ShortFormPlatform.SNAP_SPOTLIGHT, false)
         }
@@ -544,7 +545,7 @@ class AuditRegressionFixesTest {
             assertNull(prefsRepo.userPreferences.first().schedulePolicies[staleRecurringId])
         } finally {
             db.scheduleDao().getAll().forEach { db.scheduleDao().deleteById(it.id) }
-            DirectBootLockStore.replaceAllFromEntities(context, emptyList(), SystemClock.elapsedRealtime(), System.currentTimeMillis())
+            DirectBootLockStore.clearForTest(context)
         }
     }
 }

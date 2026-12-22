@@ -4,8 +4,10 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.ContextThemeWrapper
 import android.view.Gravity
@@ -75,6 +77,7 @@ import androidx.compose.ui.unit.sp
 import com.example.gemvault.MainActivity
 import com.example.gemvault.R
 import com.example.gemvault.ShortsDetectionRules
+import com.example.gemvault.blocker.StudyModeExitAction
 import com.example.gemvault.data.local.model.FocusMode
 import com.example.gemvault.focus.FocusEngineCoordinator
 import com.example.gemvault.focus.FocusSessionEngine
@@ -123,7 +126,11 @@ sealed interface BlockOverlayPayload {
         val titleOverride: String? = null,
         val subtitleOverride: String? = null,
         val showYouTubeStudyPrompt: Boolean = true,
-        val emergencyUsesRemaining: Int = 0
+        val emergencyUsesRemaining: Int = 0,
+        val softBackExit: Boolean = false,
+        val softBackSurfaceKey: String = packageName,
+        val softBackPauseMedia: Boolean = true,
+        val stayActionLabel: String? = null
     ) : BlockOverlayPayload
 
     data class MindfulPause(
@@ -144,7 +151,10 @@ class BlockOverlayController(
     private val onStayInFocus: (packageName: String) -> Unit,
     private val onContinueMindfulPass: (packageName: String) -> Unit,
     private val onOpenYouTubeStudySettings: () -> Unit,
-    private val onUseEmergencyPass: (packageName: String) -> Unit = {}
+    private val onUseEmergencyPass: (packageName: String) -> Unit = {},
+    private val onSoftBackExit: (payload: BlockOverlayPayload.CalmHardBlock) -> Unit = {
+        navigateHome(context.applicationContext)
+    }
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -163,7 +173,9 @@ class BlockOverlayController(
 
     fun isShowingHardBlockForPackage(packageName: String): Boolean {
         val current = showingPayload
-        return current is BlockOverlayPayload.CalmHardBlock && current.packageName == packageName
+        return current is BlockOverlayPayload.CalmHardBlock &&
+            current.packageName == packageName &&
+            !current.softBackExit
     }
 
     fun show(payload: BlockOverlayPayload) {
@@ -191,7 +203,7 @@ class BlockOverlayController(
             }
         }
         if (attachCandidates.isEmpty()) {
-            navigateHome(appContext)
+            handleAttachFailure(payload)
             return
         }
 
@@ -217,8 +229,13 @@ class BlockOverlayController(
                 override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                     if (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
                         if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                            val current = showingPayload
                             dismissInternal()
-                            navigateHome(appContext)
+                            if (current is BlockOverlayPayload.CalmHardBlock && current.softBackExit) {
+                                onSoftBackExit(current)
+                            } else {
+                                navigateHome(appContext)
+                            }
                         }
                         return true
                     }
@@ -239,7 +256,7 @@ class BlockOverlayController(
                                     payload = item,
                                     onStayInFocus = {
                                         dismissInternal()
-                                        onStayInFocus(item.packageName)
+                                        dispatchExitForPayload(item)
                                     },
                                     onOpenYouTubeStudy = {
                                         dismissInternal()
@@ -300,10 +317,26 @@ class BlockOverlayController(
             }
         }
 
-        // Zero silent failures: if no overlay could attach, physically kick out via HOME.
+        // Zero silent failures: if no overlay could attach, route soft-back or physically kick out via HOME.
         showingPayload = null
         activePayload = null
-        navigateHome(appContext)
+        handleAttachFailure(payload)
+    }
+
+    private fun handleAttachFailure(payload: BlockOverlayPayload) {
+        if (payload is BlockOverlayPayload.CalmHardBlock && payload.softBackExit) {
+            onSoftBackExit(payload)
+        } else {
+            navigateHome(appContext)
+        }
+    }
+
+    internal fun dispatchExitForPayload(payload: BlockOverlayPayload) {
+        if (payload is BlockOverlayPayload.CalmHardBlock && payload.softBackExit) {
+            onSoftBackExit(payload)
+        } else {
+            onStayInFocus(payload.packageName)
+        }
     }
 
     fun dismiss() {
@@ -331,6 +364,42 @@ class BlockOverlayController(
     }
 
     companion object {
+        fun pauseMediaPlayback(context: Context) {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val eventTime = SystemClock.uptimeMillis()
+            runCatching {
+                audioManager.dispatchMediaKeyEvent(
+                    KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0)
+                )
+                audioManager.dispatchMediaKeyEvent(
+                    KeyEvent(eventTime, eventTime, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0)
+                )
+            }
+        }
+
+        fun performSoftBackOrHome(
+            context: Context,
+            action: StudyModeExitAction,
+            pauseMedia: Boolean = true,
+            performPause: () -> Unit = { pauseMediaPlayback(context) },
+            performBack: () -> Boolean = {
+                val service = AccessibilityOverlayBridge.getService()
+                service?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK) == true
+            },
+            performHome: () -> Unit = { navigateHome(context) }
+        ): StudyModeExitAction {
+            if (action == StudyModeExitAction.BACK_AND_PAUSE) {
+                if (pauseMedia) {
+                    performPause()
+                }
+                if (performBack()) {
+                    return StudyModeExitAction.BACK_AND_PAUSE
+                }
+            }
+            performHome()
+            return StudyModeExitAction.FALLBACK_HOME
+        }
+
         fun navigateHome(context: Context) {
             val activeFocus = FocusEngineCoordinator.getInstance(context).runtimeState.value
             if (activeFocus != null &&
@@ -549,7 +618,7 @@ private fun CalmLockOverlayContent(
                     )
                 ) {
                     Text(
-                        text = "Stay in Focus",
+                        text = payload.stayActionLabel ?: "Stay in Focus",
                         style = TextStyle(
                             fontFamily = FontFamily.SansSerif,
                             fontWeight = FontWeight.Bold,

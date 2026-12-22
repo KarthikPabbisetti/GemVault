@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import com.example.gemvault.data.local.entity.FocusSessionEntity
+import com.example.gemvault.data.local.model.FocusSessionStatus
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -14,8 +15,42 @@ interface FocusSessionDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(session: FocusSessionEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertNew(session: FocusSessionEntity): Long
+
     @Update
     suspend fun update(session: FocusSessionEntity)
+
+    @Query(
+        "UPDATE focus_sessions " +
+            "SET tagId = :tagId, " +
+            "targetDurationMs = :targetDurationMs, " +
+            "actualDurationMs = :actualDurationMs, " +
+            "pauseCount = :pauseCount, " +
+            "completedPomodoroRounds = :completedPomodoroRounds, " +
+            "isStrictMode = :isStrictMode, " +
+            "status = :terminalStatus, " +
+            "endWallMs = :endWallMs " +
+            "WHERE id = :id AND startWallMs = :expectedStartWallMs AND status = 'RUNNING'"
+    )
+    suspend fun finalizeIfRunning(
+        id: Long,
+        expectedStartWallMs: Long,
+        tagId: Long,
+        targetDurationMs: Long,
+        actualDurationMs: Long,
+        pauseCount: Int,
+        completedPomodoroRounds: Int,
+        isStrictMode: Boolean,
+        terminalStatus: FocusSessionStatus,
+        endWallMs: Long
+    ): Int
+
+    @Query(
+        "DELETE FROM focus_sessions " +
+            "WHERE id = :id AND startWallMs = :expectedStartWallMs AND status = 'RUNNING'"
+    )
+    suspend fun discardIfRunning(id: Long, expectedStartWallMs: Long): Int
 
     @Query("SELECT * FROM focus_sessions WHERE id = :id")
     suspend fun getById(id: Long): FocusSessionEntity?
@@ -31,6 +66,9 @@ interface FocusSessionDao {
 
     @Query("SELECT * FROM focus_sessions WHERE status = 'RUNNING' ORDER BY startWallMs DESC LIMIT 1")
     suspend fun getRunningSession(): FocusSessionEntity?
+
+    @Query("SELECT * FROM focus_sessions WHERE status = 'RUNNING' ORDER BY startWallMs DESC, id DESC")
+    suspend fun getAllRunning(): List<FocusSessionEntity>
 
     @Query("SELECT * FROM focus_sessions WHERE dayKey = :dayKey ORDER BY startWallMs DESC")
     fun observeForDay(dayKey: String): Flow<List<FocusSessionEntity>>

@@ -19,6 +19,81 @@ sealed interface YouTubeStudyDecision {
     data class BlockedNonStudyChannel(val channelName: String) : YouTubeStudyDecision
 }
 
+enum class StudyModeExitAction {
+    BACK_AND_PAUSE,
+    FALLBACK_HOME
+}
+
+/**
+ * Tracks repeated in-app Back attempts for the same blocked YouTube Study Mode surface so normal
+ * autoplay/channel/Short blocks step back inside YouTube without ejecting the user, and only
+ * fall back to `GLOBAL_ACTION_HOME` if the user remains stuck on the same blocked surface.
+ */
+class StudyModeSoftBackTracker(
+    private val maxBackAttemptsBeforeHome: Int = DEFAULT_MAX_BACK_ATTEMPTS,
+    private val resetWindowMs: Long = DEFAULT_RESET_WINDOW_MS
+) {
+    private var lastSurfaceKey: String? = null
+    private var consecutiveBackCount: Int = 0
+    private var lastAttemptElapsedMs: Long = -1L
+    private var graceSurfaceKey: String? = null
+    private var graceUntilElapsedMs: Long = -1L
+
+    @Synchronized
+    fun nextAction(surfaceKey: String, nowElapsedMs: Long): StudyModeExitAction {
+        val expired = lastAttemptElapsedMs >= 0L &&
+            (nowElapsedMs - lastAttemptElapsedMs) > resetWindowMs
+        if (expired || lastSurfaceKey != surfaceKey) {
+            lastSurfaceKey = surfaceKey
+            consecutiveBackCount = 0
+        }
+        lastAttemptElapsedMs = nowElapsedMs
+        consecutiveBackCount += 1
+        return if (consecutiveBackCount > maxBackAttemptsBeforeHome) {
+            reset()
+            StudyModeExitAction.FALLBACK_HOME
+        } else {
+            StudyModeExitAction.BACK_AND_PAUSE
+        }
+    }
+
+    @Synchronized
+    fun recordGraceWindow(
+        surfaceKey: String,
+        nowElapsedMs: Long,
+        graceMs: Long = DEFAULT_BACK_GRACE_MS
+    ) {
+        graceSurfaceKey = surfaceKey
+        graceUntilElapsedMs = nowElapsedMs + graceMs.coerceAtLeast(0L)
+    }
+
+    @Synchronized
+    fun remainingGraceMs(surfaceKey: String, nowElapsedMs: Long): Long {
+        if (graceSurfaceKey != surfaceKey || graceUntilElapsedMs < 0L) return 0L
+        val remaining = graceUntilElapsedMs - nowElapsedMs
+        return if (remaining > 0L) remaining else 0L
+    }
+
+    @Synchronized
+    fun isInGraceWindow(surfaceKey: String, nowElapsedMs: Long): Boolean =
+        remainingGraceMs(surfaceKey, nowElapsedMs) > 0L
+
+    @Synchronized
+    fun reset() {
+        lastSurfaceKey = null
+        consecutiveBackCount = 0
+        lastAttemptElapsedMs = -1L
+        graceSurfaceKey = null
+        graceUntilElapsedMs = -1L
+    }
+
+    companion object {
+        const val DEFAULT_MAX_BACK_ATTEMPTS = 2
+        const val DEFAULT_RESET_WINDOW_MS = 10_000L
+        const val DEFAULT_BACK_GRACE_MS = 600L
+    }
+}
+
 /**
  * Evaluates YouTube screens for Study Mode: normalizes whitelisted channel names/handles,
  * extracts watch-page channel attribution from Accessibility nodes, and gates home feed
@@ -101,6 +176,16 @@ object YouTubeStudyModeEngine {
         return compactFull.isNotEmpty() && compactFull in whitelistedNormalizedKeys
     }
 
+    fun surfaceKeyFor(packageName: String, decision: YouTubeStudyDecision): String = when (decision) {
+        is YouTubeStudyDecision.BlockedNonStudyChannel -> {
+            val normalized = normalizeChannelKey(decision.channelName)
+                .ifEmpty { decision.channelName.trim().lowercase(Locale.ROOT) }
+            "$packageName:CHANNEL:$normalized"
+        }
+        YouTubeStudyDecision.BlockedHomeFeed -> "$packageName:HOME_FEED"
+        YouTubeStudyDecision.Allowed -> ""
+    }
+
     fun evaluateScreen(
         analysis: YouTubeScreenAnalysis,
         studyModeEnabled: Boolean,
@@ -154,10 +239,15 @@ object YouTubeStudyModeEngine {
                 }
 
                 if (whitelistedNormalizedKeys.isEmpty()) {
+                    lastChannelDecision = null
                     return YouTubeStudyDecision.BlockedNonStudyChannel("YouTube")
                 }
 
-                return lastChannelDecision ?: YouTubeStudyDecision.Allowed
+                // Clear stale channel decision when the watch page exposes no channel node
+                // (e.g., fullscreen landscape lectures or Search/Home transitions) so the
+                // previous video's block never bleeds onto the next screen.
+                lastChannelDecision = null
+                return YouTubeStudyDecision.Allowed
             }
         }
 

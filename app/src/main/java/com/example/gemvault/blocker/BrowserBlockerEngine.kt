@@ -286,7 +286,9 @@ object BrowserBlockerEngine {
         }
 
         val uri = runCatching { URI.create(withScheme) }.getOrNull()
-        val parsedHost = (uri?.host?.takeIf { it.isNotBlank() } ?: parseHostFallback(withScheme))
+        val parsedHost = decodeUnreservedPercentEncoding(
+            uri?.host?.takeIf { it.isNotBlank() } ?: parseHostFallback(withScheme)
+        )
             .lowercase(Locale.ROOT)
             .substringBefore(':')
             .removePrefix("www.")
@@ -296,9 +298,9 @@ object BrowserBlockerEngine {
         if (parsedHost.isEmpty()) return null
         if (!parsedHost.contains('.') && parsedHost != "localhost") return null
 
-        val path = (uri?.rawPath ?: parsePathFallback(withScheme))
+        val path = decodeUnreservedPercentEncoding(uri?.rawPath ?: parsePathFallback(withScheme))
             .lowercase(Locale.ROOT)
-        val query = (uri?.rawQuery ?: parseQueryFallback(withScheme))
+        val query = decodeUnreservedPercentEncoding(uri?.rawQuery ?: parseQueryFallback(withScheme))
             .lowercase(Locale.ROOT)
 
         return ParsedBrowserUrl(
@@ -477,6 +479,34 @@ object BrowserBlockerEngine {
         val combined = "${parsed.host} ${parsed.path} ${parsed.query}".lowercase(Locale.ROOT)
         val tokens = combined.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
         return tokens.any { it == cleaned }
+    }
+
+    /** Decode RFC 3986 unreserved bytes once, without turning encoded separators into syntax. */
+    private fun decodeUnreservedPercentEncoding(raw: String): String {
+        if (!raw.contains('%')) return raw
+        val decoded = StringBuilder(raw.length)
+        var index = 0
+        while (index < raw.length) {
+            if (raw[index] == '%' && index + 2 < raw.length) {
+                val high = raw[index + 1].digitToIntOrNull(16)
+                val low = raw[index + 2].digitToIntOrNull(16)
+                if (high != null && low != null) {
+                    val char = ((high shl 4) or low).toChar()
+                    val isUnreserved = char in 'a'..'z' ||
+                        char in 'A'..'Z' ||
+                        char in '0'..'9' ||
+                        char == '-' || char == '.' || char == '_' || char == '~'
+                    if (isUnreserved) {
+                        decoded.append(char)
+                        index += 3
+                        continue
+                    }
+                }
+            }
+            decoded.append(raw[index])
+            index++
+        }
+        return decoded.toString()
     }
 
     private fun parseHostFallback(urlWithScheme: String): String {

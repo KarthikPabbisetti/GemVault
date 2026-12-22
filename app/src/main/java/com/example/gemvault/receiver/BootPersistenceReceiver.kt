@@ -4,7 +4,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
-import android.os.UserManager
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
@@ -14,6 +13,8 @@ import androidx.work.workDataOf
 import com.example.gemvault.DetoxTimerManager
 import com.example.gemvault.data.local.DirectBootLockStore
 import com.example.gemvault.data.local.GemVaultDatabase
+import com.example.gemvault.data.local.StrictLockRecoveryRepository
+import com.example.gemvault.data.local.UserStorageAvailability
 import com.example.gemvault.scheduler.ScheduleAlarmManager
 import com.example.gemvault.scheduler.ServiceHealthWatchdog
 
@@ -41,16 +42,14 @@ class BootPersistenceReceiver : BroadcastReceiver() {
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED -> {
                 DirectBootLockStore.reconcileAll(appContext)
-                val userManager = appContext.getSystemService(Context.USER_SERVICE) as? UserManager
-                if (userManager?.isUserUnlocked != false) {
+                if (UserStorageAvailability.isCredentialStorageAvailable(appContext)) {
                     reconcileDetoxPrefs(appContext)
                     enqueueReconciliationWork(appContext, reinstalledPackage = null)
                 }
             }
             Intent.ACTION_PACKAGE_ADDED -> {
                 val pkg = intent.data?.schemeSpecificPart?.takeIf { it.isNotBlank() } ?: return
-                val userManager = appContext.getSystemService(Context.USER_SERVICE) as? UserManager
-                if (userManager?.isUserUnlocked != false) {
+                if (UserStorageAvailability.isCredentialStorageAvailable(appContext)) {
                     enqueueReconciliationWork(appContext, reinstalledPackage = pkg)
                 }
             }
@@ -103,40 +102,35 @@ class BootPersistenceReceiver : BroadcastReceiver() {
     }
 }
 
+internal suspend fun reconcileStrictLockStores(
+    context: Context,
+    currentElapsedMs: Long = SystemClock.elapsedRealtime(),
+    nowWallMs: Long = System.currentTimeMillis(),
+    currentBootCount: Int = DetoxTimerManager.getCurrentBootCount(context)
+) {
+    val appContext = context.applicationContext
+    if (!UserStorageAvailability.isCredentialStorageAvailable(appContext)) {
+        return
+    }
+    StrictLockRecoveryRepository.getInstance(appContext).reconcileAll(
+        ceUnlocked = true,
+        currentElapsedMs = currentElapsedMs,
+        nowWallMs = nowWallMs,
+        currentBootCount = currentBootCount
+    )
+}
+
 class BootReconciliationWorker(
     appContext: Context,
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        if (!UserStorageAvailability.isCredentialStorageAvailable(applicationContext)) {
+            return Result.retry()
+        }
         val db = GemVaultDatabase.getInstance(applicationContext)
-        val activeDirectBootLocks = DirectBootLockStore.reconcileAll(applicationContext)
-        val activeIds = activeDirectBootLocks.map { it.lockId }.toSet()
-
-        val dbLocks = db.strictLockStateDao().getAllActive()
-        for (lock in dbLocks) {
-            if (lock.lockId !in activeIds) {
-                db.strictLockStateDao().deleteById(lock.lockId)
-            }
-        }
-
-        val updatedLocks = activeDirectBootLocks.map { snap ->
-            com.example.gemvault.data.local.entity.StrictLockStateEntity(
-                lockId = snap.lockId,
-                sourceType = snap.sourceType,
-                sourceId = snap.sourceId,
-                startWallMs = snap.startWallMs,
-                startElapsedRealtimeMs = snap.startElapsedRealtimeMs,
-                durationMs = snap.durationMs,
-                bootCountAtStart = snap.bootCountAtStart,
-                accumulatedPreRebootMs = snap.accumulatedPreRebootMs,
-                hideHomeScreen = snap.hideHomeScreen,
-                blockSplitScreen = snap.blockSplitScreen,
-                blockFloatingWindow = snap.blockFloatingWindow,
-                uninstallProtected = snap.uninstallProtected
-            )
-        }
-        updatedLocks.forEach { db.strictLockStateDao().upsert(it) }
+        reconcileStrictLockStores(applicationContext)
 
         val reinstalledPkg = inputData.getString(KEY_REINSTALLED_PKG)
         if (!reinstalledPkg.isNullOrBlank()) {

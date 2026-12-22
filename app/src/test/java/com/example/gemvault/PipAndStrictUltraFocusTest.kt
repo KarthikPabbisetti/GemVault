@@ -323,7 +323,7 @@ class PipAndStrictUltraFocusTest {
             if (focusCoordinator.runtimeState.value != null) {
                 focusCoordinator.stopSession(completedNaturally = false)
             }
-            DirectBootLockStore.replaceAllFromEntities(context, emptyList())
+            DirectBootLockStore.clearForTest(context)
             db.strictLockStateDao().deleteById("active_focus_session")
 
             focusCoordinator.startSession(
@@ -372,7 +372,7 @@ class PipAndStrictUltraFocusTest {
                 focusCoordinator.stopSession(completedNaturally = true)
             }
             DetoxTimerManager.cancelTimer(storage, DetoxTimerManager.Platform.YOUTUBE)
-            DirectBootLockStore.replaceAllFromEntities(context, emptyList())
+            DirectBootLockStore.clearForTest(context)
         }
     }
 

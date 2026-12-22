@@ -18,7 +18,8 @@ data class ScheduleExtraPolicy(
     fun normalized(): ScheduleExtraPolicy = copy(
         alarmToneLabel = alarmToneLabel.trim().ifBlank { DEFAULT_ALARM_TONE },
         breakMinutes = breakMinutes.coerceIn(1, 30),
-        breakCount = breakCount.coerceIn(0, 12)
+        breakCount = breakCount.coerceIn(0, 12),
+        blockHomeScreen = false
     )
 
     companion object {
