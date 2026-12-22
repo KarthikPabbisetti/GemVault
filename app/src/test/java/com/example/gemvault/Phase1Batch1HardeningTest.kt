@@ -73,12 +73,7 @@ class Phase1Batch1HardeningTest {
         if (userManager != null) {
             Shadows.shadowOf(userManager).setUserUnlocked(true)
         }
-        DirectBootLockStore.replaceAllFromEntities(
-            context,
-            emptyList(),
-            nowElapsedMs = SystemClock.elapsedRealtime(),
-            nowWallMs = System.currentTimeMillis()
-        )
+        DirectBootLockStore.clearForTest(context)
     }
 
     private fun gemVaultDatabaseInstanceOrNull(): GemVaultDatabase? {
@@ -415,12 +410,7 @@ class Phase1Batch1HardeningTest {
             if (coordinator.runtimeState.value != null) {
                 coordinator.stopSession(completedNaturally = true)
             }
-            DirectBootLockStore.replaceAllFromEntities(
-                context,
-                emptyList(),
-                SystemClock.elapsedRealtime(),
-                System.currentTimeMillis()
-            )
+            DirectBootLockStore.clearForTest(context)
         }
     }
 }

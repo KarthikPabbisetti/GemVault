@@ -179,7 +179,7 @@ class Part5HardeningTest {
         assertEquals(1, reconciled.size)
         assertTrue(reconciled[0].accumulatedPreRebootMs in 55_000L..65_000L)
 
-        DirectBootLockStore.removeLock(context, "active_focus_session")
+        DirectBootLockStore.clearForTest(context)
         assertFalse(DirectBootLockStore.hasActiveStrictLock(context))
     }
 }

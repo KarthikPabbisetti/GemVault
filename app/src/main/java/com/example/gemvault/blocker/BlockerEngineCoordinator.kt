@@ -8,7 +8,9 @@ import com.example.gemvault.ExternalDetectionRules
 import com.example.gemvault.data.local.DirectBootLockMath
 import com.example.gemvault.data.local.DirectBootLockSnapshot
 import com.example.gemvault.data.local.DirectBootLockStore
+import com.example.gemvault.data.local.EffectiveLockStateSource
 import com.example.gemvault.data.local.GemVaultDatabase
+import com.example.gemvault.data.local.StrictLockRecoveryRepository
 import com.example.gemvault.data.local.UserPreferences
 import com.example.gemvault.data.local.UserPreferencesRepository
 import com.example.gemvault.data.local.entity.AppCategoryEntity
@@ -53,14 +55,22 @@ data class BlockerRulesSnapshot(
  * UserPreferences, and [ExternalDetectionRules] for low-latency evaluation inside
  * [com.example.gemvault.ShortsBlockerService].
  */
-class BlockerEngineCoordinator private constructor(context: Context) {
+class BlockerEngineCoordinator private constructor(
+    context: Context,
+    databaseOverride: GemVaultDatabase? = null,
+    private val effectiveLockSourceOverride: EffectiveLockStateSource? = null,
+    autoStart: Boolean = true
+) {
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val db by lazy { GemVaultDatabase.getInstance(appContext) }
+    private val db by lazy { databaseOverride ?: GemVaultDatabase.getInstance(appContext) }
     private val prefsRepo by lazy { UserPreferencesRepository.create(appContext) }
     private val focusCoordinator = FocusEngineCoordinator.getInstance(appContext)
+    private val effectiveLockSource: EffectiveLockStateSource by lazy {
+        effectiveLockSourceOverride ?: StrictLockRecoveryRepository.getInstance(appContext)
+    }
     private val isCollectingStarted = AtomicBoolean(false)
 
     @Volatile
@@ -72,7 +82,9 @@ class BlockerEngineCoordinator private constructor(context: Context) {
         private set
 
     init {
-        startCollectingRules()
+        if (autoStart) {
+            startCollectingRules()
+        }
     }
 
     fun reloadExternalRulesFromAssets() {
@@ -91,6 +103,15 @@ class BlockerEngineCoordinator private constructor(context: Context) {
         }
         // Refresh OEM intent resolution after unlock; Direct Boot may initially return no handlers.
         reloadExternalRulesFromAssets()
+        // Trigger initial authoritative recovery when using the production repository so
+        // effectiveLocks is warm without BlockerEngineCoordinator ever mutating persistence.
+        if (effectiveLockSourceOverride == null) {
+            scope.launch {
+                runCatching {
+                    StrictLockRecoveryRepository.getInstance(appContext).reconcileAll(ceUnlocked = true)
+                }
+            }
+        }
         scope.launch {
             runCatching {
                 val baseRulesFlow = combine(
@@ -115,47 +136,9 @@ class BlockerEngineCoordinator private constructor(context: Context) {
                 combine(
                     baseRulesFlow,
                     db.appCategoryDao().observeAll(),
-                    db.strictLockStateDao().observeAllActive(),
+                    effectiveLockSource.effectiveLocks,
                     db.scheduleDao().observeAll()
-                ) { partial, categories, strictLocks, schedules ->
-                    val nowElapsed = SystemClock.elapsedRealtime()
-                    val nowWall = System.currentTimeMillis()
-                    val bootCount = DetoxTimerManager.getCurrentBootCount(appContext)
-                    val reconciledDirectBoot = DirectBootLockStore.reconcileAll(
-                        appContext,
-                        currentElapsedMs = nowElapsed,
-                        nowWallMs = nowWall,
-                        currentBootCount = bootCount
-                    ).associateBy { it.lockId }
-
-                    val activeLocks = ArrayList<StrictLockStateEntity>(strictLocks.size)
-                    val expiredIds = ArrayList<String>()
-                    for (entity in strictLocks) {
-                        val dbSnap = reconciledDirectBoot[entity.lockId]
-                        val candidateSnap = if (dbSnap != null &&
-                            dbSnap.startWallMs == entity.startWallMs &&
-                            dbSnap.bootCountAtStart >= entity.bootCountAtStart
-                        ) {
-                            dbSnap
-                        } else {
-                            entity.toDirectBootSnapshot()
-                        }
-                        if (DirectBootLockMath.reconcile(candidateSnap, nowElapsed, nowWall, bootCount).isActive) {
-                            activeLocks.add(entity)
-                        } else {
-                            expiredIds.add(entity.lockId)
-                        }
-                    }
-
-                    if (expiredIds.isNotEmpty()) {
-                        scope.launch {
-                            for (expiredId in expiredIds) {
-                                runCatching { db.strictLockStateDao().deleteById(expiredId) }
-                            }
-                        }
-                    }
-
-                    DirectBootLockStore.replaceAllFromEntities(appContext, activeLocks, nowElapsed, nowWall)
+                ) { partial, categories, projection, schedules ->
                     BlockerRulesSnapshot(
                         isInitialized = true,
                         prefs = partial.prefs,
@@ -164,7 +147,7 @@ class BlockerEngineCoordinator private constructor(context: Context) {
                         websiteRules = partial.websiteRules,
                         appLimitsByPackage = partial.appLimitsByPackage,
                         categoriesByPackage = categories.associateBy { it.packageName },
-                        strictLocks = activeLocks,
+                        strictLocks = projection.locks,
                         schedules = schedules,
                         scheduleBlockedPackagesById = schedules.associate { schedule ->
                             schedule.id to parseBlockedPackagesJson(schedule.blockedPackagesJson)
@@ -232,7 +215,6 @@ class BlockerEngineCoordinator private constructor(context: Context) {
         val bootCount = DetoxTimerManager.getCurrentBootCount(appContext)
         val directBootById = DirectBootLockStore.loadAll(appContext).associateBy { it.lockId }
         val active = ArrayList<StrictLockStateEntity>(currentLocks.size)
-        val expiredIds = ArrayList<String>()
         for (entity in currentLocks) {
             val dbSnap = directBootById[entity.lockId]
             val candidateSnap = if (dbSnap != null &&
@@ -245,15 +227,6 @@ class BlockerEngineCoordinator private constructor(context: Context) {
             }
             if (DirectBootLockMath.reconcile(candidateSnap, nowElapsed, nowWall, bootCount).isActive) {
                 active.add(entity)
-            } else {
-                expiredIds.add(entity.lockId)
-            }
-        }
-        if (expiredIds.isNotEmpty()) {
-            scope.launch {
-                for (expiredId in expiredIds) {
-                    runCatching { db.strictLockStateDao().deleteById(expiredId) }
-                }
             }
         }
         return active
@@ -301,7 +274,7 @@ class BlockerEngineCoordinator private constructor(context: Context) {
 
     fun isSplitScreenBlockedNow(): Boolean {
         if (!snapshot.isInitialized) {
-            return DirectBootLockStore.reconcileAll(appContext).any { it.blockSplitScreen } ||
+            return DirectBootLockStore.evaluateActiveLocks(appContext).any { it.blockSplitScreen } ||
                 getActiveFocusState()?.config?.ultraFocus?.strictMode == true
         }
         if (snapshot.prefs.strictBlockSplitScreen) return true
@@ -311,7 +284,7 @@ class BlockerEngineCoordinator private constructor(context: Context) {
 
     fun isFloatingWindowBlockedNow(): Boolean {
         if (!snapshot.isInitialized) {
-            return DirectBootLockStore.reconcileAll(appContext).any { it.blockFloatingWindow } ||
+            return DirectBootLockStore.evaluateActiveLocks(appContext).any { it.blockFloatingWindow } ||
                 getActiveFocusState()?.config?.ultraFocus?.strictMode == true
         }
         if (snapshot.prefs.strictBlockFloatingWindow) return true
@@ -330,7 +303,7 @@ class BlockerEngineCoordinator private constructor(context: Context) {
             activeStrictLocks()
         } else {
             return (activeFocus != null && !activeFocus.isBreakActive && activeFocus.config.ultraFocus.blockHomeScreen) ||
-                DirectBootLockStore.reconcileAll(appContext).any { it.hideHomeScreen }
+                DirectBootLockStore.evaluateActiveLocks(appContext).any { it.hideHomeScreen }
         }
         if (activeFocus != null) {
             if (!activeFocus.isBreakActive && activeFocus.config.ultraFocus.blockHomeScreen) {
@@ -387,6 +360,7 @@ class BlockerEngineCoordinator private constructor(context: Context) {
             packageName,
             snapshot.categoriesByPackage[packageName]
         )
+        if (isAlwaysAllowed) return false
         if (FocusEngineCoordinator.isPackageBlockedByActiveFocus(
                 activeFocus,
                 packageName,
@@ -496,6 +470,26 @@ class BlockerEngineCoordinator private constructor(context: Context) {
                     BlockerEngineCoordinator(appCtx).also { INSTANCE = it }
                 }
             }
+        }
+
+        internal fun createForTest(
+            context: Context,
+            database: GemVaultDatabase,
+            effectiveLockSource: EffectiveLockStateSource,
+            initialSnapshot: BlockerRulesSnapshot = BlockerRulesSnapshot()
+        ): BlockerEngineCoordinator = BlockerEngineCoordinator(
+            context = context,
+            databaseOverride = database,
+            effectiveLockSourceOverride = effectiveLockSource,
+            autoStart = false
+        ).also { it.snapshot = initialSnapshot }
+
+        internal fun setSnapshotForTest(coordinator: BlockerEngineCoordinator, snap: BlockerRulesSnapshot) {
+            coordinator.snapshot = snap
+        }
+
+        internal fun closeForTest(coordinator: BlockerEngineCoordinator) {
+            runCatching { coordinator.scope.cancel() }
         }
 
         internal fun resetForTest() {

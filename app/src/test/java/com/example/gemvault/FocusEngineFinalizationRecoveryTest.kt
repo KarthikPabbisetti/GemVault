@@ -61,12 +61,7 @@ class FocusEngineFinalizationRecoveryTest {
         prefs = context.getSharedPreferences("gemvault_focus_checkpoint_test", Context.MODE_PRIVATE)
         prefs.edit().clear().commit()
         checkpointStore = FocusCheckpointStore(prefs)
-        DirectBootLockStore.replaceAllFromEntities(
-            context,
-            emptyList(),
-            nowElapsedMs = SystemClock.elapsedRealtime(),
-            nowWallMs = System.currentTimeMillis()
-        )
+        DirectBootLockStore.clearForTest(context)
         coordinator = FocusEngineCoordinator.createForTest(
             context = context,
             database = db,
@@ -79,12 +74,7 @@ class FocusEngineFinalizationRecoveryTest {
     fun tearDown() {
         coordinator.closeForTest()
         db.close()
-        DirectBootLockStore.replaceAllFromEntities(
-            context,
-            emptyList(),
-            nowElapsedMs = SystemClock.elapsedRealtime(),
-            nowWallMs = System.currentTimeMillis()
-        )
+        DirectBootLockStore.clearForTest(context)
     }
 
     private fun sampleState(

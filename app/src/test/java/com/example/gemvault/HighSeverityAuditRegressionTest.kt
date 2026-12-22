@@ -67,12 +67,7 @@ class HighSeverityAuditRegressionTest {
         FocusEngineCoordinator.resetForTest()
         GemVaultDatabase.resetForTest()
         val context = ApplicationProvider.getApplicationContext<Context>()
-        DirectBootLockStore.replaceAllFromEntities(
-            context,
-            emptyList(),
-            nowElapsedMs = 1L,
-            nowWallMs = 1L
-        )
+        DirectBootLockStore.clearForTest(context)
     }
 
     @Test

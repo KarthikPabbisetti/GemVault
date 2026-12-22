@@ -448,7 +448,7 @@ class StudyHomeAllowlistTest {
                 focusCoordinator.stopSession(completedNaturally = true)
             }
             db.strictLockStateDao().deleteById("active_focus_session")
-            DirectBootLockStore.replaceAllFromEntities(context, emptyList())
+            DirectBootLockStore.clearForTest(context)
         }
     }
 
