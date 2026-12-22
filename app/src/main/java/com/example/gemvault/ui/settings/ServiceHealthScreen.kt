@@ -592,9 +592,15 @@ fun ServiceHealthScreen(
                         BackgroundRestrictionState.RESTRICTED_BUCKET -> "Restricted Bucket"
                         BackgroundRestrictionState.BACKGROUND_RESTRICTED -> "Background Restricted"
                     }
+                    val managedByDeviceAdmin = snapshot?.isBatteryUnrestrictedByDeviceAdmin == true
+                    val batterySubtitle = if (managedByDeviceAdmin) {
+                        "Status: Unrestricted (Managed & locked by Device Admin)"
+                    } else {
+                        "Status: $batteryLabel — prevents Doze/OS kills during Focus sessions"
+                    }
                     PermissionStatusCard(
                         title = "Battery & Background",
-                        subtitle = "Status: $batteryLabel — prevents Doze/OS kills during Focus sessions",
+                        subtitle = batterySubtitle,
                         isGranted = bgState == BackgroundRestrictionState.UNRESTRICTED,
                         grantedLabel = "Unrestricted",
                         actionLabel = batteryLabel,
@@ -664,7 +670,16 @@ fun ServiceHealthScreen(
 
                 // 7. OEM Reliability Checklist Card
                 item {
-                    val doneCount = oemProfile.steps.count { it.id in confirmedStepIds }
+                    val batteryUnrestricted = bgState == BackgroundRestrictionState.UNRESTRICTED
+                    val managedByDeviceAdmin = snapshot?.isBatteryUnrestrictedByDeviceAdmin == true
+                    val isStepAutoSatisfied: (OemGuidedStep) -> Boolean = { step ->
+                        !step.requiresManualConfirmation &&
+                            step.target == OemDeepLinkTarget.ANDROID_IGNORE_BATTERY_OPTIMIZATIONS &&
+                            batteryUnrestricted
+                    }
+                    val doneCount = oemProfile.steps.count { step ->
+                        step.id in confirmedStepIds || isStepAutoSatisfied(step)
+                    }
                     GemVaultCard(modifier = Modifier.fillMaxWidth()) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -730,9 +745,18 @@ fun ServiceHealthScreen(
                                     modifier = Modifier.padding(vertical = 8.dp)
                                 )
                             }
+                            val autoSatisfied = isStepAutoSatisfied(step)
                             OemStepRow(
                                 step = step,
                                 isConfirmed = step.id in confirmedStepIds,
+                                isAutoSatisfied = autoSatisfied,
+                                autoSatisfiedNote = when {
+                                    autoSatisfied && managedByDeviceAdmin ->
+                                        "Managed & locked by Device Admin — battery usage is already Unrestricted."
+                                    autoSatisfied ->
+                                        "Already set to Unrestricted — no manual toggle needed."
+                                    else -> null
+                                },
                                 showExpandedHint = expandedManualStepId == step.id,
                                 onToggleConfirmed = { checked ->
                                     onToggleOemStepConfirmed(step.id, checked)
@@ -952,13 +976,24 @@ private fun SectionLabel(title: String) {
 private fun OemStepRow(
     step: OemGuidedStep,
     isConfirmed: Boolean,
+    isAutoSatisfied: Boolean = false,
+    autoSatisfiedNote: String? = null,
     showExpandedHint: Boolean,
     onToggleConfirmed: (Boolean) -> Unit,
     onActionClick: () -> Unit
 ) {
     val colors = GemVaultTheme.colors
     val isCritical = step.priority == OemStepPriority.CRITICAL
-    val chipColor = if (isCritical) colors.warningAmber else colors.textSecondary
+    val chipColor = when {
+        isAutoSatisfied -> colors.primaryAccent
+        isCritical -> colors.warningAmber
+        else -> colors.textSecondary
+    }
+    val chipLabel = when {
+        isAutoSatisfied -> "Auto-satisfied"
+        isCritical -> "Critical"
+        else -> "Recommended"
+    }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -966,11 +1001,13 @@ private fun OemStepRow(
             verticalAlignment = Alignment.Top
         ) {
             Checkbox(
-                checked = isConfirmed,
-                onCheckedChange = onToggleConfirmed,
+                checked = isConfirmed || isAutoSatisfied,
+                enabled = !isAutoSatisfied,
+                onCheckedChange = if (isAutoSatisfied) null else onToggleConfirmed,
                 colors = CheckboxDefaults.colors(
                     checkedColor = colors.primaryAccent,
-                    uncheckedColor = colors.textMuted
+                    uncheckedColor = colors.textMuted,
+                    disabledCheckedColor = colors.primaryAccent.copy(alpha = 0.7f)
                 )
             )
             Column(
@@ -988,7 +1025,7 @@ private fun OemStepRow(
                         border = BorderStroke(1.dp, chipColor.copy(alpha = 0.6f))
                     ) {
                         Text(
-                            text = if (isCritical) "Critical" else "Recommended",
+                            text = chipLabel,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = chipColor,
@@ -1004,34 +1041,36 @@ private fun OemStepRow(
                 }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = step.summary,
+                    text = autoSatisfiedNote ?: step.summary,
                     style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary
+                    color = if (isAutoSatisfied) colors.primaryAccent else colors.textSecondary
                 )
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = step.manualPathHint,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = if (showExpandedHint) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (showExpandedHint) colors.primaryAccent else colors.textMuted
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = onActionClick,
-                    shape = RoundedCornerShape(100.dp),
-                    border = BorderStroke(1.dp, colors.cardBorder),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                ) {
+                if (!isAutoSatisfied) {
+                    Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = if (step.target == OemDeepLinkTarget.MANUAL_RECENTS_LOCK) {
-                            "How to Lock"
-                        } else {
-                            "Open Settings"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.textPrimary
+                        text = step.manualPathHint,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = if (showExpandedHint) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (showExpandedHint) colors.primaryAccent else colors.textMuted
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onActionClick,
+                        shape = RoundedCornerShape(100.dp),
+                        border = BorderStroke(1.dp, colors.cardBorder),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (step.target == OemDeepLinkTarget.MANUAL_RECENTS_LOCK) {
+                                "How to Lock"
+                            } else {
+                                "Open Settings"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary
+                        )
+                    }
                 }
             }
         }

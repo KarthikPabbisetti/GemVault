@@ -63,8 +63,14 @@ data class ServiceHealthSnapshot(
     val oemProfile: OemReliabilityProfile,
     val confirmedOemStepIds: Set<String>,
     val overallLevel: OverallHealthLevel,
-    val needsRestrictedSettingsGuidance: Boolean
-)
+    val needsRestrictedSettingsGuidance: Boolean,
+    val appStandbyBucket: Int? = null
+) {
+    val isBatteryUnrestrictedByDeviceAdmin: Boolean
+        get() = isDeviceAdminActive &&
+            !isIgnoringBatteryOptimizations &&
+            backgroundRestrictionState == BackgroundRestrictionState.UNRESTRICTED
+}
 
 /**
  * Read-only runtime diagnostics collector evaluating live Accessibility binding state
@@ -74,6 +80,23 @@ data class ServiceHealthSnapshot(
 object ServiceHealthDiagnostics {
 
     private const val RECENT_KILL_LOOKBACK_MS = 7L * 24L * 3_600_000L
+
+    /** Mirrors @SystemApi UsageStatsManager.STANDBY_BUCKET_EXEMPTED (5). */
+    internal const val STANDBY_BUCKET_EXEMPTED = 5
+
+    internal fun resolveEffectiveBatteryUnrestricted(
+        isIgnoringBatteryOptimizations: Boolean,
+        isDeviceAdminActive: Boolean,
+        appStandbyBucket: Int?
+    ): Boolean = isIgnoringBatteryOptimizations ||
+        (
+            isDeviceAdminActive &&
+                (
+                    appStandbyBucket == null ||
+                        appStandbyBucket == 0 ||
+                        appStandbyBucket in 1..UsageStatsManager.STANDBY_BUCKET_ACTIVE
+                    )
+            )
 
     internal fun resolveAccessibilityState(
         enabledInSettings: Boolean,
@@ -116,7 +139,9 @@ object ServiceHealthDiagnostics {
         durabilityRepairPending: Boolean,
         recentOemKill: RecentSystemKillInfo?,
         oemProfile: OemReliabilityProfile,
-        confirmedOemStepIds: Set<String>
+        confirmedOemStepIds: Set<String>,
+        isDeviceAdminActive: Boolean = false,
+        appStandbyBucket: Int? = null
     ): OverallHealthLevel {
         if (accessibilityState != AccessibilityHealthState.ACTIVE ||
             !hasOverlayPermission ||
@@ -128,13 +153,19 @@ object ServiceHealthDiagnostics {
             return OverallHealthLevel.ACTION_REQUIRED
         }
 
+        val effectiveBatteryUnrestricted = resolveEffectiveBatteryUnrestricted(
+            isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
+            isDeviceAdminActive = isDeviceAdminActive,
+            appStandbyBucket = appStandbyBucket
+        )
+
         val hasUnconfirmedCriticalManualStep = oemProfile.steps.any { step ->
             step.priority == OemStepPriority.CRITICAL &&
                 step.requiresManualConfirmation &&
                 step.id !in confirmedOemStepIds
         }
 
-        if (!isIgnoringBatteryOptimizations ||
+        if (!effectiveBatteryUnrestricted ||
             !canScheduleExactAlarms ||
             !hasNotificationPermission ||
             backgroundRestrictionState == BackgroundRestrictionState.RESTRICTED_BUCKET ||
@@ -199,17 +230,31 @@ object ServiceHealthDiagnostics {
             appContext.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
         }.getOrNull()
 
-        val backgroundRestrictionState = resolveBackgroundRestrictionState(
-            activityManager = activityManager,
-            usageStatsManager = usageStatsManager,
-            isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations
-        )
-
         val isDeviceAdminActive = runCatching {
             val dpm = appContext.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
             val admin = ComponentName(appContext, AppDeviceAdminReceiver::class.java)
             dpm?.isAdminActive(admin) == true
         }.getOrDefault(false)
+
+        val isBackgroundRestricted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { activityManager?.isBackgroundRestricted == true }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        val appStandbyBucket: Int? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { usageStatsManager?.appStandbyBucket }.getOrNull()
+        } else {
+            null
+        }
+
+        val backgroundRestrictionState = resolveBackgroundRestrictionState(
+            isBackgroundRestricted = isBackgroundRestricted,
+            appStandbyBucket = appStandbyBucket,
+            isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
+            isDeviceAdminActive = isDeviceAdminActive,
+            sdkInt = Build.VERSION.SDK_INT
+        )
 
         val isUninstallProtectionEnabled = runCatching {
             FocusEngineCoordinator.isStrictBlockUninstallFlagEnabled(appContext)
@@ -241,7 +286,9 @@ object ServiceHealthDiagnostics {
             durabilityRepairPending = durabilityRepairPending,
             recentOemKill = recentOemKill,
             oemProfile = oemProfile,
-            confirmedOemStepIds = confirmedOemStepIds
+            confirmedOemStepIds = confirmedOemStepIds,
+            isDeviceAdminActive = isDeviceAdminActive,
+            appStandbyBucket = appStandbyBucket
         )
 
         val needsRestrictedSettingsGuidance = resolveNeedsRestrictedSettingsGuidance(
@@ -265,28 +312,35 @@ object ServiceHealthDiagnostics {
             oemProfile = oemProfile,
             confirmedOemStepIds = confirmedOemStepIds,
             overallLevel = overallLevel,
-            needsRestrictedSettingsGuidance = needsRestrictedSettingsGuidance
+            needsRestrictedSettingsGuidance = needsRestrictedSettingsGuidance,
+            appStandbyBucket = appStandbyBucket
         )
     }
 
-    private fun resolveBackgroundRestrictionState(
-        activityManager: ActivityManager?,
-        usageStatsManager: UsageStatsManager?,
-        isIgnoringBatteryOptimizations: Boolean
+    internal fun resolveBackgroundRestrictionState(
+        isBackgroundRestricted: Boolean,
+        appStandbyBucket: Int?,
+        isIgnoringBatteryOptimizations: Boolean,
+        isDeviceAdminActive: Boolean,
+        sdkInt: Int = Build.VERSION.SDK_INT
     ): BackgroundRestrictionState {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val restricted = runCatching { activityManager?.isBackgroundRestricted == true }.getOrDefault(false)
-            if (restricted) {
+        if (sdkInt >= Build.VERSION_CODES.P) {
+            if (isBackgroundRestricted) {
                 return BackgroundRestrictionState.BACKGROUND_RESTRICTED
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bucket = runCatching { usageStatsManager?.appStandbyBucket ?: 0 }.getOrDefault(0)
-                if (bucket >= UsageStatsManager.STANDBY_BUCKET_RESTRICTED) {
-                    return BackgroundRestrictionState.RESTRICTED_BUCKET
-                }
+            if (sdkInt >= Build.VERSION_CODES.R &&
+                appStandbyBucket != null &&
+                appStandbyBucket >= UsageStatsManager.STANDBY_BUCKET_RESTRICTED
+            ) {
+                return BackgroundRestrictionState.RESTRICTED_BUCKET
             }
         }
-        return if (isIgnoringBatteryOptimizations) {
+        val effectiveBatteryUnrestricted = resolveEffectiveBatteryUnrestricted(
+            isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
+            isDeviceAdminActive = isDeviceAdminActive,
+            appStandbyBucket = appStandbyBucket
+        )
+        return if (effectiveBatteryUnrestricted) {
             BackgroundRestrictionState.UNRESTRICTED
         } else {
             BackgroundRestrictionState.OPTIMIZED

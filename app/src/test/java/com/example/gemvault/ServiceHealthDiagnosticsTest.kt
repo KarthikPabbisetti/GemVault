@@ -13,6 +13,7 @@ import com.example.gemvault.health.OemFamily
 import com.example.gemvault.health.OemStepPriority
 import com.example.gemvault.health.OverallHealthLevel
 import com.example.gemvault.health.ServiceHealthDiagnostics
+import com.example.gemvault.health.ServiceHealthSnapshot
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -154,6 +155,105 @@ class ServiceHealthDiagnosticsTest {
             confirmedOemStepIds = allXiaomiCriticalIds
         )
         assertEquals(OverallHealthLevel.ACTION_REQUIRED, repairPending)
+    }
+
+    @Test
+    fun deviceAdminActiveWithExemptedActiveOrUnavailableBucket_reportsUnrestrictedAndHealthy() {
+        val motorolaProfile = OemDetector.profileForFamily(OemFamily.MOTOROLA)
+        val unrestrictedBuckets = listOf(5, 10, 0, null)
+
+        for (bucket in unrestrictedBuckets) {
+            val bgState = ServiceHealthDiagnostics.resolveBackgroundRestrictionState(
+                isBackgroundRestricted = false,
+                appStandbyBucket = bucket,
+                isIgnoringBatteryOptimizations = false,
+                isDeviceAdminActive = true,
+                sdkInt = 34
+            )
+            assertEquals("bucket=$bucket", BackgroundRestrictionState.UNRESTRICTED, bgState)
+
+            val level = ServiceHealthDiagnostics.computeOverallHealthLevel(
+                accessibilityState = AccessibilityHealthState.ACTIVE,
+                hasUsageAccess = true,
+                hasOverlayPermission = true,
+                hasNotificationPermission = true,
+                canScheduleExactAlarms = true,
+                isIgnoringBatteryOptimizations = false,
+                backgroundRestrictionState = bgState,
+                focusRecoveryState = FocusRecoveryState.READY,
+                durabilityRepairPending = false,
+                recentOemKill = null,
+                oemProfile = motorolaProfile,
+                confirmedOemStepIds = emptySet(),
+                isDeviceAdminActive = true,
+                appStandbyBucket = bucket
+            )
+            assertEquals("bucket=$bucket", OverallHealthLevel.HEALTHY, level)
+
+            val snapshot = ServiceHealthSnapshot(
+                accessibilityState = AccessibilityHealthState.ACTIVE,
+                hasUsageAccess = true,
+                hasOverlayPermission = true,
+                hasNotificationPermission = true,
+                canScheduleExactAlarms = true,
+                isIgnoringBatteryOptimizations = false,
+                backgroundRestrictionState = bgState,
+                isDeviceAdminActive = true,
+                isUninstallProtectionEnabled = false,
+                focusRecoveryState = FocusRecoveryState.READY,
+                durabilityRepairPending = false,
+                recentOemKill = null,
+                oemProfile = motorolaProfile,
+                confirmedOemStepIds = emptySet(),
+                overallLevel = level,
+                needsRestrictedSettingsGuidance = false,
+                appStandbyBucket = bucket
+            )
+            assertTrue("bucket=$bucket", snapshot.isBatteryUnrestrictedByDeviceAdmin)
+        }
+    }
+
+    @Test
+    fun notIgnoringBatteryWithoutAdminOrWithDemotedBucket_doesNotReportUnrestricted() {
+        val motorolaProfile = OemDetector.profileForFamily(OemFamily.MOTOROLA)
+
+        val cases = listOf(
+            Triple(false, 5, BackgroundRestrictionState.OPTIMIZED),
+            Triple(false, 10, BackgroundRestrictionState.OPTIMIZED),
+            Triple(true, 20, BackgroundRestrictionState.OPTIMIZED),
+            Triple(true, 30, BackgroundRestrictionState.OPTIMIZED),
+            Triple(true, 40, BackgroundRestrictionState.OPTIMIZED),
+            Triple(true, 45, BackgroundRestrictionState.RESTRICTED_BUCKET)
+        )
+
+        for ((adminActive, bucket, expectedBg) in cases) {
+            val bgState = ServiceHealthDiagnostics.resolveBackgroundRestrictionState(
+                isBackgroundRestricted = false,
+                appStandbyBucket = bucket,
+                isIgnoringBatteryOptimizations = false,
+                isDeviceAdminActive = adminActive,
+                sdkInt = 34
+            )
+            assertEquals("admin=$adminActive, bucket=$bucket", expectedBg, bgState)
+
+            val level = ServiceHealthDiagnostics.computeOverallHealthLevel(
+                accessibilityState = AccessibilityHealthState.ACTIVE,
+                hasUsageAccess = true,
+                hasOverlayPermission = true,
+                hasNotificationPermission = true,
+                canScheduleExactAlarms = true,
+                isIgnoringBatteryOptimizations = false,
+                backgroundRestrictionState = bgState,
+                focusRecoveryState = FocusRecoveryState.READY,
+                durabilityRepairPending = false,
+                recentOemKill = null,
+                oemProfile = motorolaProfile,
+                confirmedOemStepIds = emptySet(),
+                isDeviceAdminActive = adminActive,
+                appStandbyBucket = bucket
+            )
+            assertEquals("admin=$adminActive, bucket=$bucket", OverallHealthLevel.NEEDS_ATTENTION, level)
+        }
     }
 
     @Test
