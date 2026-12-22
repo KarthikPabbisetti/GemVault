@@ -47,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -479,6 +480,7 @@ private fun GemVaultNavHost(
         }
 
         composable(ROUTE_SERVICE_HEALTH) {
+            val healthContext = LocalContext.current
             ServiceHealthScreen(
                 uiState = uiState,
                 onBack = { navController.popBackStack() },
@@ -490,7 +492,14 @@ private fun GemVaultNavHost(
                 onRequestBatteryOptimizationSettings = onRequestBatteryOptimizationSettings,
                 onOpenAppInfoSettings = onOpenAppInfoSettings,
                 onRequestDeviceAdmin = onRequestDeviceAdmin,
-                onReleaseDeviceAdmin = { viewModel.releaseDeviceAdmin() }
+                onReleaseDeviceAdmin = { viewModel.releaseDeviceAdmin() },
+                onRefreshHealth = viewModel::refreshServiceHealth,
+                onToggleOemStepConfirmed = viewModel::setOemHealthStepConfirmed,
+                onLaunchOemTarget = { step ->
+                    viewModel.launchOemHealthTarget(healthContext, step.target, step)
+                },
+                onRetryPersistenceRepair = viewModel::retryPersistenceRepair,
+                onClearCorruptFocusRecovery = viewModel::clearCorruptFocusRecovery
             )
         }
     }
