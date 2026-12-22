@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.room.withTransaction
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
@@ -149,6 +150,57 @@ internal fun activeRemainingMs(window: ScheduleWindowTrigger?, nowMs: Long): Lon
     if (window.startEpochMs >= window.endEpochMs) return null
     if (nowMs < window.startEpochMs || nowMs >= window.endEpochMs) return null
     return window.endEpochMs - nowMs
+}
+
+private fun hasSameScheduleDefinition(a: ScheduleEntity, b: ScheduleEntity): Boolean =
+    a.id == b.id &&
+        a.type == b.type &&
+        a.daysOfWeekBitmask == b.daysOfWeekBitmask &&
+        a.oneTimeDateKey == b.oneTimeDateKey &&
+        a.startMinuteOfDay == b.startMinuteOfDay &&
+        a.endMinuteOfDay == b.endMinuteOfDay
+
+internal suspend fun completeScheduleInTransaction(
+    db: GemVaultDatabase,
+    scheduleId: Long,
+    nowMs: Long,
+    accountingDay: LocalDate,
+    goalMinutes: Int,
+    expectedSchedule: ScheduleEntity? = null
+): Boolean {
+    return db.withTransaction {
+        val scheduleDao = db.scheduleDao()
+        val current = scheduleDao.getById(scheduleId) ?: return@withTransaction false
+        if (!current.isEnabled) return@withTransaction false
+        if (current.status != ScheduleStatus.ACTIVE) return@withTransaction false
+        if (current.snoozedUntilMs?.let { it > nowMs } == true) return@withTransaction false
+        if (expectedSchedule != null && !hasSameScheduleDefinition(current, expectedSchedule)) {
+            return@withTransaction false
+        }
+
+        val affected = if (current.type == ScheduleType.ONE_TIME) {
+            scheduleDao.completeOneTimeIfActive(current.id, nowMs)
+        } else {
+            scheduleDao.completeRecurringIfActive(current.id, nowMs)
+        }
+        if (affected != 1) return@withTransaction false
+
+        val streakDao = db.streakRecordDao()
+        val dayKey = accountingDay.toString()
+        val yesterday = streakDao.getByDay(accountingDay.minusDays(1).toString())
+        val baseStreak = StreakCalculator.computeBaseStreak(yesterday)
+        streakDao.insertIfAbsent(
+            StreakRecordEntity(
+                dayKey = dayKey,
+                dailyGoalMinutes = goalMinutes,
+                currentStreakCount = baseStreak
+            )
+        )
+        check(streakDao.incrementSchedulesCompleted(dayKey) == 1) {
+            "Expected streak record row for $dayKey to exist after insertIfAbsent"
+        }
+        true
+    }
 }
 
 /**
@@ -362,9 +414,11 @@ object ScheduleAlarmManager {
         val db = GemVaultDatabase.getInstance(appContext)
         val dao = db.scheduleDao()
         val schedules = dao.getAll()
-        val schedulePolicies = runCatching {
-            UserPreferencesRepository.create(appContext).userPreferences.first().schedulePolicies
-        }.getOrDefault(emptyMap())
+        val prefs = runCatching {
+            UserPreferencesRepository.create(appContext).userPreferences.first()
+        }.getOrNull()
+        val schedulePolicies = prefs?.schedulePolicies.orEmpty()
+        val goalMinutes = prefs?.dailyFocusGoalMinutes ?: 480
         val now = LocalDateTime.now()
         val nowMs = System.currentTimeMillis()
         val nowElapsed = SystemClock.elapsedRealtime()
@@ -377,15 +431,31 @@ object ScheduleAlarmManager {
             val extraPolicy = schedulePolicies[schedule.id]
 
             if (isWindowActive) {
-                if (schedule.status != ScheduleStatus.ACTIVE) {
-                    dao.updateStatus(schedule.id, ScheduleStatus.ACTIVE, null)
+                val effectiveSchedule = if (schedule.status != ScheduleStatus.ACTIVE) {
+                    val latest = dao.getById(schedule.id)
+                    if (latest == null || !isScheduleWindowActiveNow(latest, now)) {
+                        continue
+                    }
+                    if (latest.status == ScheduleStatus.ACTIVE) {
+                        latest
+                    } else if (dao.activateIfEligible(latest.id, latest.status, nowMs) == 1) {
+                        latest.copy(status = ScheduleStatus.ACTIVE, snoozedUntilMs = null)
+                    } else {
+                        continue
+                    }
+                } else {
+                    val latest = dao.getById(schedule.id)
+                    if (latest == null || !isScheduleWindowActiveNow(latest, now)) {
+                        continue
+                    }
+                    latest
                 }
                 if (extraPolicy?.blockNotifications == true) {
                     anyActiveScheduleRequestsDnd = true
                 }
-                val needsLock = schedule.isStrict
+                val needsLock = effectiveSchedule.isStrict
                 if (needsLock) {
-                    val window = ScheduleTriggerCalculator.computeUpcomingWindow(schedule, now)
+                    val window = ScheduleTriggerCalculator.computeUpcomingWindow(effectiveSchedule, now)
                     val remainingMs = activeRemainingMs(window, nowMs)
                     if (remainingMs == null) {
                         db.strictLockStateDao().deleteById(lockId)
@@ -394,15 +464,15 @@ object ScheduleAlarmManager {
                         val lock = StrictLockStateEntity(
                             lockId = lockId,
                             sourceType = "SCHEDULE",
-                            sourceId = schedule.id.toString(),
+                            sourceId = effectiveSchedule.id.toString(),
                             startWallMs = nowMs,
                             startElapsedRealtimeMs = nowElapsed,
                             durationMs = remainingMs,
                             bootCountAtStart = bootCount,
                             hideHomeScreen = false,
-                            uninstallProtected = schedule.isStrict,
-                            blockSplitScreen = schedule.isStrict,
-                            blockFloatingWindow = schedule.isStrict
+                            uninstallProtected = effectiveSchedule.isStrict,
+                            blockSplitScreen = effectiveSchedule.isStrict,
+                            blockFloatingWindow = effectiveSchedule.isStrict
                         )
                         db.strictLockStateDao().upsert(lock)
                         DirectBootLockStore.upsertLock(appContext, lock, nowElapsed, nowMs)
@@ -414,17 +484,16 @@ object ScheduleAlarmManager {
             } else {
                 db.strictLockStateDao().deleteById(lockId)
                 DirectBootLockStore.removeLock(appContext, lockId)
-                if (schedule.status == ScheduleStatus.ACTIVE) {
-                    if (schedule.type == ScheduleType.ONE_TIME) {
-                        dao.updateStatus(schedule.id, ScheduleStatus.ENDED, null)
-                        dao.setEnabled(schedule.id, false)
-                    } else {
-                        dao.updateStatus(schedule.id, ScheduleStatus.SCHEDULED, null)
-                    }
-                    val snoozed = schedule.snoozedUntilMs?.let { it > nowMs } == true
-                    if (schedule.isEnabled && !snoozed) {
-                        incrementSchedulesCompletedToday(appContext, db)
-                    }
+                val snoozed = schedule.snoozedUntilMs?.let { it > nowMs } == true
+                if (schedule.status == ScheduleStatus.ACTIVE && schedule.isEnabled && !snoozed) {
+                    completeScheduleInTransaction(
+                        db = db,
+                        scheduleId = schedule.id,
+                        nowMs = nowMs,
+                        accountingDay = now.toLocalDate(),
+                        goalMinutes = goalMinutes,
+                        expectedSchedule = schedule
+                    )
                 }
             }
         }
@@ -443,35 +512,6 @@ object ScheduleAlarmManager {
             }
         }
         rearmAll(appContext, dao.getAll())
-    }
-
-    private suspend fun incrementSchedulesCompletedToday(context: Context, db: GemVaultDatabase) {
-        val todayDate = LocalDate.now()
-        val today = todayDate.toString()
-        val yesterday = todayDate.minusDays(1).toString()
-        val streakDao = db.streakRecordDao()
-        val existing = streakDao.getByDay(today)
-        val yesterdayRecord = streakDao.getByDay(yesterday)
-        val goalMinutes = runCatching {
-            UserPreferencesRepository.create(context).userPreferences.first().dailyFocusGoalMinutes
-        }.getOrDefault(480)
-        val baseStreak = StreakCalculator.computeBaseStreak(yesterdayRecord)
-        streakDao.upsert(
-            (existing ?: StreakRecordEntity(
-                dayKey = today,
-                focusMinutesLogged = 0,
-                dailyGoalMinutes = goalMinutes,
-                goalMet = false,
-                limitsRespected = true,
-                schedulesCompleted = 0,
-                currentStreakCount = baseStreak
-            )).let {
-                it.copy(
-                    dailyGoalMinutes = goalMinutes,
-                    schedulesCompleted = it.schedulesCompleted + 1
-                )
-            }
-        )
     }
 }
 

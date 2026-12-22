@@ -5,6 +5,7 @@ import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.os.SystemClock
+import androidx.room.withTransaction
 import com.example.gemvault.AppDeviceAdminReceiver
 import com.example.gemvault.DetoxTimerManager
 import com.example.gemvault.ExternalDetectionRules
@@ -951,7 +952,7 @@ class FocusEngineCoordinator private constructor(context: Context) {
                     )
                     sessionDao.upsert(entity)
                     if (outcome.status == FocusSessionStatus.COMPLETED) {
-                        updateTodayStreakRecord()
+                        updateStreakRecordForDay(entity.dayKey)
                     }
                     GemVaultWidgetUpdater.requestUpdateAll(appContext)
                 }
@@ -1097,36 +1098,53 @@ class FocusEngineCoordinator private constructor(context: Context) {
     }
 
     suspend fun updateTodayStreakRecord() {
-        val todayDate = LocalDate.now()
-        val today = todayDate.toString()
-        val totalFocusedMs = db.focusSessionDao().getTotalFocusedMsForDay(today)
-        val focusedMinutes = (totalFocusedMs / 60_000L).toInt()
-        val goalMinutes = prefsRepo.userPreferences.first().dailyFocusGoalMinutes
-        val goalMet = focusedMinutes >= goalMinutes
-        val streakDao = db.streakRecordDao()
-        val existingToday = streakDao.getByDay(today)
-        val yesterdayKey = todayDate.minusDays(1).toString()
-        val yesterday = streakDao.getByDay(yesterdayKey)
-        val baseStreak = StreakCalculator.computeBaseStreak(yesterday)
-        val todayActiveCredit = goalMet ||
-            (existingToday?.freezeUsed == true) ||
-            (existingToday?.repaired == true)
-        val newStreak = if (todayActiveCredit) baseStreak + 1 else baseStreak
+        updateStreakRecordForDay(LocalDate.now().toString())
+    }
 
-        streakDao.upsert(
-            StreakRecordEntity(
-                dayKey = today,
-                focusMinutesLogged = focusedMinutes,
-                dailyGoalMinutes = goalMinutes,
-                goalMet = goalMet,
-                limitsRespected = existingToday?.limitsRespected ?: true,
-                schedulesCompleted = existingToday?.schedulesCompleted ?: 0,
-                currentStreakCount = newStreak,
-                freezeUsed = existingToday?.freezeUsed ?: false,
-                repaired = existingToday?.repaired ?: false,
-                wasResetByEmergency = existingToday?.wasResetByEmergency ?: false
+    suspend fun updateStreakRecordForDay(dayKey: String) {
+        val targetDate = runCatching { LocalDate.parse(dayKey) }.getOrNull() ?: return
+        val normalizedDayKey = targetDate.toString()
+        val yesterdayKey = targetDate.minusDays(1).toString()
+        val isHistoricalDay = targetDate != LocalDate.now()
+        val configuredGoalMinutes = prefsRepo.userPreferences.first().dailyFocusGoalMinutes
+
+        db.withTransaction {
+            val totalFocusedMs = db.focusSessionDao().getTotalFocusedMsForDay(normalizedDayKey)
+            val focusedMinutes = (totalFocusedMs / 60_000L).toInt()
+            val streakDao = db.streakRecordDao()
+            val existing = streakDao.getByDay(normalizedDayKey)
+            val effectiveGoalMinutes = if (isHistoricalDay && existing != null) {
+                existing.dailyGoalMinutes
+            } else {
+                configuredGoalMinutes
+            }
+            val goalMet = focusedMinutes >= effectiveGoalMinutes
+            val yesterday = streakDao.getByDay(yesterdayKey)
+            val baseStreak = StreakCalculator.computeBaseStreak(yesterday)
+            val activeCredit = goalMet ||
+                (existing?.freezeUsed == true) ||
+                (existing?.repaired == true)
+            val newStreak = if (activeCredit) baseStreak + 1 else baseStreak
+
+            streakDao.insertIfAbsent(
+                StreakRecordEntity(
+                    dayKey = normalizedDayKey,
+                    dailyGoalMinutes = effectiveGoalMinutes,
+                    currentStreakCount = baseStreak
+                )
             )
-        )
+            check(
+                streakDao.updateFocusDerivedFields(
+                    dayKey = normalizedDayKey,
+                    focusMinutesLogged = focusedMinutes,
+                    dailyGoalMinutes = effectiveGoalMinutes,
+                    goalMet = goalMet,
+                    currentStreakCount = newStreak
+                ) == 1
+            ) {
+                "Expected streak record row for $normalizedDayKey to exist after insertIfAbsent"
+            }
+        }
     }
 
     fun reconcileExpirationIfNeeded() {
