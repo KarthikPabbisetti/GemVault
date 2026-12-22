@@ -190,20 +190,6 @@ class FocusCheckpointStore internal constructor(
         return true
     }
 
-    // Legacy compatibility wrappers retained solely for B2.3 compilation; removed in B2.4.
-    fun save(state: FocusRuntimeState) {
-        saveRunning(legacyInstanceId(state.sessionId, state.startWallMs), state)
-    }
-
-    fun load(): FocusRuntimeState? = when (val read = read()) {
-        is FocusCheckpointRead.Running -> read.state
-        else -> null
-    }
-
-    fun clear() {
-        clearChecked()
-    }
-
     private fun resolveInstanceId(values: Map<String, *>): String? {
         val version = if (KEY_VERSION in values) {
             values[KEY_VERSION] as? Int ?: return null

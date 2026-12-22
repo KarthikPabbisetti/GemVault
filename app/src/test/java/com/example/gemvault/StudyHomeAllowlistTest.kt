@@ -20,6 +20,7 @@ import com.example.gemvault.data.local.UserPreferencesRepository
 import com.example.gemvault.data.local.entity.StrictLockStateEntity
 import com.example.gemvault.data.local.model.FocusMode
 import com.example.gemvault.data.usage.AppCategoryClassifier
+import com.example.gemvault.focus.FocusCheckpointRead
 import com.example.gemvault.focus.FocusCheckpointStore
 import com.example.gemvault.focus.FocusEngineCoordinator
 import com.example.gemvault.focus.FocusRuntimeState
@@ -145,7 +146,7 @@ class StudyHomeAllowlistTest {
 
         // CheckpointStore round-trips allowedStudyPackages
         val checkpointStore = FocusCheckpointStore(context)
-        val reloaded = checkpointStore.load()
+        val reloaded = (checkpointStore.read() as? FocusCheckpointRead.Running)?.state
         assertEquals(started.config.allowedStudyPackages, reloaded?.config?.allowedStudyPackages)
 
         // Shopping & social apps NOT in allowedStudyPackages must be blocked even if not in blockedPackages

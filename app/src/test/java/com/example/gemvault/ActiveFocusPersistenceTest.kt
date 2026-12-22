@@ -3,6 +3,7 @@ package com.example.gemvault
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.gemvault.data.local.model.FocusMode
+import com.example.gemvault.focus.FocusCheckpointRead
 import com.example.gemvault.focus.FocusCheckpointStore
 import com.example.gemvault.focus.FocusRuntimeState
 import com.example.gemvault.focus.FocusSessionConfig
@@ -24,7 +25,7 @@ class ActiveFocusPersistenceTest {
     fun checkpointStore_persistsAndRestoresBreakPomodoroAndStrictState() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val store = FocusCheckpointStore(context)
-        store.clear()
+        store.clearChecked()
 
         val savedState = FocusRuntimeState(
             sessionId = 42L,
@@ -63,10 +64,11 @@ class ActiveFocusPersistenceTest {
             )
         )
 
-        store.save(savedState)
-        val restored = store.load()
+        store.saveRunning("test-inst-42", savedState)
+        val read = store.read()
+        assertTrue(read is FocusCheckpointRead.Running)
+        val restored = (read as FocusCheckpointRead.Running).state
         assertNotNull(restored)
-        restored!!
 
         assertEquals(42L, restored.sessionId)
         assertEquals(FocusMode.POMODORO, restored.config.mode)
