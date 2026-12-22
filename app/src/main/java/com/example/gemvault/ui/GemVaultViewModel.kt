@@ -15,6 +15,7 @@ import com.example.gemvault.ShortsBlockerService
 import com.example.gemvault.ShortsDetectionRules
 import com.example.gemvault.blocker.YouTubeStudyModeEngine
 import com.example.gemvault.data.local.GemVaultDatabase
+import com.example.gemvault.data.local.StrictLockRecoveryRepository
 import com.example.gemvault.data.repository.ScheduleMutationRepository
 import com.example.gemvault.data.repository.ScheduleMutationResult
 import com.example.gemvault.data.local.StreakCalculator
@@ -46,7 +47,14 @@ import com.example.gemvault.data.usage.UsageRollupWorker
 import com.example.gemvault.data.usage.UsageStatsStitcher
 import com.example.gemvault.focus.AmbientTrack
 import com.example.gemvault.focus.FocusEngineCoordinator
+import com.example.gemvault.focus.FocusRecoveryState
 import com.example.gemvault.focus.FocusSessionConfig
+import com.example.gemvault.health.OemDeepLinkTarget
+import com.example.gemvault.health.OemGuidedStep
+import com.example.gemvault.health.OemLaunchResult
+import com.example.gemvault.health.OemSettingsIntentResolver
+import com.example.gemvault.health.ServiceHealthDiagnostics
+import com.example.gemvault.health.ServiceHealthSnapshot
 import com.example.gemvault.focus.InstalledAppItem
 import com.example.gemvault.focus.InstalledAppsProvider
 import com.example.gemvault.focus.StartFocusLauncherState
@@ -72,7 +80,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -105,10 +115,12 @@ class GemVaultViewModel(application: Application) : AndroidViewModel(application
     private val websiteRuleDao = database.websiteRuleDao()
     private val ytWhitelistDao = database.ytChannelWhitelistDao()
     private val strictLockDao = database.strictLockStateDao()
+    private val strictLockRecoveryRepository = StrictLockRecoveryRepository.getInstance(appContext)
     private val scheduleMutations = ScheduleMutationRepository.getInstance(appContext)
 
     private val installedAppsFlow = MutableStateFlow<List<InstalledAppItem>>(emptyList())
     private val permissionsFlow = MutableStateFlow(readPermissionsSnapshot())
+    private val serviceHealthRefreshTrigger = MutableStateFlow(0L)
     private val focusLauncherStateFlow = MutableStateFlow(StartFocusLauncherState())
     private val todayDateFlow = MutableStateFlow(LocalDate.now())
     private val isSyncingUsageFlow = MutableStateFlow(true)
@@ -223,14 +235,35 @@ class GemVaultViewModel(application: Application) : AndroidViewModel(application
             }
         }
 
-        val runtimeFlow = combine(
+        val serviceHealthFlow = combine(
+            ShortsBlockerService.isServiceConnected,
+            prefsRepo.confirmedOemHealthSteps,
+            focusCoordinator.recoveryState,
+            strictLockRecoveryRepository.durabilityRepairPending,
+            serviceHealthRefreshTrigger
+        ) { _, confirmedSteps, _, _, _ ->
+            confirmedSteps
+        }.mapLatest { confirmedSteps ->
+            withContext(Dispatchers.IO) {
+                ServiceHealthDiagnostics.collectSnapshot(
+                    context = appContext,
+                    confirmedOemStepIds = confirmedSteps
+                )
+            }
+        }
+
+        val runtimeBaseFlow = combine(
             focusCoordinator.runtimeState,
             detoxController.uiState,
             strictLockDao.observeAllActive(),
             focusLauncherStateFlow,
             minuteTickFlow
         ) { a, d, strictLocks, launcherState, nowDt ->
-            RuntimeAndLauncherBundle(a, d, strictLocks, launcherState, nowDt)
+            RuntimeAndLauncherBundle(a, d, strictLocks, launcherState, nowDt, serviceHealth = null)
+        }
+
+        val runtimeFlow = combine(runtimeBaseFlow, serviceHealthFlow) { base, health ->
+            base.copy(serviceHealth = health)
         }
 
         viewModelScope.launch {
@@ -308,7 +341,7 @@ class GemVaultViewModel(application: Application) : AndroidViewModel(application
                     historyAndEnvFlow,
                     runtimeFlow
                 ) { core, usage, blocks, env, runtimeBundle ->
-                    val (runtimeState, detoxState, strictLocks, launcherState, now) = runtimeBundle
+                    val (runtimeState, detoxState, strictLocks, launcherState, now, serviceHealth) = runtimeBundle
                     val anyStrictSchedule = core.schedules.any {
                         it.isEnabled && it.isStrict && isScheduleWindowActiveNow(it, now)
                     }
@@ -359,7 +392,8 @@ class GemVaultViewModel(application: Application) : AndroidViewModel(application
                         activeFocusRuntime = runtimeState,
                         detoxState = detoxState,
                         isStrictModeActiveNow = isStrictNow,
-                        focusLauncherState = launcherState
+                        focusLauncherState = launcherState,
+                        serviceHealth = serviceHealth
                     )
                 }
             }.collect { newState ->
@@ -1131,6 +1165,47 @@ class GemVaultViewModel(application: Application) : AndroidViewModel(application
         return disabled
     }
 
+    fun refreshServiceHealth() {
+        detoxController.refresh()
+        permissionsFlow.value = readPermissionsSnapshot()
+        serviceHealthRefreshTrigger.value = serviceHealthRefreshTrigger.value + 1L
+    }
+
+    fun setOemHealthStepConfirmed(stepId: String, confirmed: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            prefsRepo.setOemHealthStepConfirmed(stepId, confirmed)
+        }
+    }
+
+    fun resetOemHealthConfirmations() {
+        viewModelScope.launch(Dispatchers.IO) {
+            prefsRepo.clearOemHealthConfirmations()
+        }
+    }
+
+    fun launchOemHealthTarget(
+        context: Context,
+        target: OemDeepLinkTarget,
+        step: OemGuidedStep? = null
+    ): OemLaunchResult = OemSettingsIntentResolver.launchTarget(context, target)
+
+    fun retryPersistenceRepair() {
+        viewModelScope.launch(Dispatchers.IO) {
+            focusCoordinator.retryRecovery()
+            strictLockRecoveryRepository.reconcileAll(ceUnlocked = true)
+            refreshServiceHealth()
+        }
+    }
+
+    fun clearCorruptFocusRecovery() {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (focusCoordinator.recoveryState.value == FocusRecoveryState.CORRUPT) {
+                focusCoordinator.clearCorruptRecovery()
+                refreshServiceHealth()
+            }
+        }
+    }
+
     fun releaseDeviceAdmin(): Boolean {
         if (_uiState.value.isStrictModeActiveNow) return false
         val released = FocusEngineCoordinator.releaseDeviceAdminIfIdle(appContext)
@@ -1166,7 +1241,8 @@ class GemVaultViewModel(application: Application) : AndroidViewModel(application
         val detoxState: com.example.gemvault.DetoxShieldUiState,
         val strictLocks: List<StrictLockStateEntity>,
         val launcherState: StartFocusLauncherState,
-        val now: LocalDateTime
+        val now: LocalDateTime,
+        val serviceHealth: ServiceHealthSnapshot?
     )
 
     private data class PermissionsSnapshot(

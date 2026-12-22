@@ -15,6 +15,7 @@ import com.example.gemvault.data.local.entity.YtChannelWhitelistEntity
 import com.example.gemvault.focus.FocusRuntimeState
 import com.example.gemvault.focus.InstalledAppItem
 import com.example.gemvault.focus.StartFocusLauncherState
+import com.example.gemvault.health.ServiceHealthSnapshot
 
 data class ScreenTimeSummary(
     val totalMs: Long = 0L,
@@ -62,7 +63,8 @@ data class GemVaultAppUiState(
     val activeFocusRuntime: FocusRuntimeState? = null,
     val detoxState: DetoxShieldUiState = DetoxShieldUiState(),
     val isStrictModeActiveNow: Boolean = false,
-    val focusLauncherState: StartFocusLauncherState = StartFocusLauncherState()
+    val focusLauncherState: StartFocusLauncherState = StartFocusLauncherState(),
+    val serviceHealth: ServiceHealthSnapshot? = null
 ) {
     val isFocusModeActive: Boolean get() = activeFocusRuntime != null
 
