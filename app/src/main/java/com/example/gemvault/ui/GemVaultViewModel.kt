@@ -14,8 +14,9 @@ import com.example.gemvault.DetoxTimerManager.Platform
 import com.example.gemvault.ShortsBlockerService
 import com.example.gemvault.ShortsDetectionRules
 import com.example.gemvault.blocker.YouTubeStudyModeEngine
-import com.example.gemvault.data.local.DirectBootLockStore
 import com.example.gemvault.data.local.GemVaultDatabase
+import com.example.gemvault.data.repository.ScheduleMutationRepository
+import com.example.gemvault.data.repository.ScheduleMutationResult
 import com.example.gemvault.data.local.StreakCalculator
 import com.example.gemvault.data.local.ThemeAppearanceMode
 import com.example.gemvault.data.local.UserPreferences
@@ -104,6 +105,7 @@ class GemVaultViewModel(application: Application) : AndroidViewModel(application
     private val websiteRuleDao = database.websiteRuleDao()
     private val ytWhitelistDao = database.ytChannelWhitelistDao()
     private val strictLockDao = database.strictLockStateDao()
+    private val scheduleMutations = ScheduleMutationRepository.getInstance(appContext)
 
     private val installedAppsFlow = MutableStateFlow<List<InstalledAppItem>>(emptyList())
     private val permissionsFlow = MutableStateFlow(readPermissionsSnapshot())
@@ -856,34 +858,26 @@ class GemVaultViewModel(application: Application) : AndroidViewModel(application
 
     // --- Schedule Actions ---
 
-    private fun isScheduleLockedStrictNow(schedule: ScheduleEntity?): Boolean =
-        schedule != null && schedule.isEnabled && schedule.isStrict && isScheduleWindowActiveNow(schedule)
+    private fun handleScheduleMutationResult(result: ScheduleMutationResult) {
+        when (result) {
+            ScheduleMutationResult.Applied,
+            ScheduleMutationResult.Unchanged,
+            ScheduleMutationResult.NotFound,
+            ScheduleMutationResult.NotEligible,
+            ScheduleMutationResult.RepairPending,
+            is ScheduleMutationResult.Invalid -> Unit
+        }
+    }
 
     fun toggleScheduleEnabled(scheduleId: Long, enabled: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val existing = scheduleDao.getById(scheduleId) ?: return@launch
-            if (!enabled && isScheduleLockedStrictNow(existing)) return@launch
-            scheduleDao.setEnabled(scheduleId, enabled)
-            if (!enabled) {
-                scheduleDao.updateStatus(scheduleId, ScheduleStatus.PAUSED, null)
-                strictLockDao.deleteById("schedule_$scheduleId")
-                DirectBootLockStore.removeLock(appContext, "schedule_$scheduleId")
-            } else {
-                scheduleDao.updateStatus(scheduleId, ScheduleStatus.SCHEDULED, null)
-            }
-            ScheduleAlarmManager.reconcileActiveScheduleStatuses(appContext)
+        viewModelScope.launch {
+            handleScheduleMutationResult(scheduleMutations.setEnabled(scheduleId, enabled))
         }
     }
 
     fun snoozeSchedule15m(scheduleId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val existing = scheduleDao.getById(scheduleId) ?: return@launch
-            if (isScheduleLockedStrictNow(existing)) return@launch
-            val snoozeUntil = System.currentTimeMillis() + 15 * 60_000L
-            scheduleDao.updateStatus(scheduleId, ScheduleStatus.PAUSED, snoozeUntil)
-            strictLockDao.deleteById("schedule_$scheduleId")
-            DirectBootLockStore.removeLock(appContext, "schedule_$scheduleId")
-            ScheduleAlarmManager.reconcileActiveScheduleStatuses(appContext)
+        viewModelScope.launch {
+            handleScheduleMutationResult(scheduleMutations.snooze(scheduleId, 15 * 60_000L))
         }
     }
 
@@ -929,85 +923,32 @@ class GemVaultViewModel(application: Application) : AndroidViewModel(application
         blockHomeScreen: Boolean = false,
         oneTimeDateKey: String? = null
     ) {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (!ScheduleTriggerCalculator.isValidTimeRange(startMinuteOfDay, endMinuteOfDay)) {
-                return@launch
-            }
-            val existing = if (scheduleId > 0L) scheduleDao.getById(scheduleId) else null
-            if (isScheduleLockedStrictNow(existing)) {
-                return@launch
-            }
-            val blockedJson = JSONArray(blockedPackages.sorted()).toString()
-            val nowDt = LocalDateTime.now()
-            val todayDate = nowDt.toLocalDate()
-            val defaultOneTimeKey = if (type == ScheduleType.ONE_TIME) {
-                val wrapsMidnight = endMinuteOfDay <= startMinuteOfDay
-                val endTime = LocalTime.of(
-                    (endMinuteOfDay / 60).coerceIn(0, 23),
-                    (endMinuteOfDay % 60).coerceIn(0, 59)
-                )
-                val todayEnd = LocalDateTime.of(
-                    if (wrapsMidnight) todayDate.plusDays(1) else todayDate,
-                    endTime
-                )
-                if (todayEnd.isAfter(nowDt)) todayDate.toString() else todayDate.plusDays(1).toString()
-            } else {
-                null
-            }
-            val candidate = ScheduleEntity(
-                id = existing?.id ?: 0L,
-                title = title.trim().ifEmpty { "Study Schedule" },
-                emoji = emoji.ifEmpty { "📚" },
+        viewModelScope.launch {
+            val result = scheduleMutations.saveSchedule(
+                scheduleId = scheduleId,
+                title = title,
+                emoji = emoji,
                 type = type,
-                daysOfWeekBitmask = daysBitmask,
-                oneTimeDateKey = if (type == ScheduleType.ONE_TIME) {
-                    oneTimeDateKey?.takeIf { it.isNotBlank() }
-                        ?: existing?.oneTimeDateKey
-                        ?: defaultOneTimeKey
-                } else {
-                    null
-                },
                 startMinuteOfDay = startMinuteOfDay,
                 endMinuteOfDay = endMinuteOfDay,
-                tagId = existing?.tagId ?: 1L,
+                daysBitmask = daysBitmask,
                 isStrict = isStrict,
                 ringStartAlarm = ringStartAlarm,
-                isEnabled = existing?.isEnabled ?: true,
-                status = existing?.status ?: ScheduleStatus.SCHEDULED,
-                snoozedUntilMs = existing?.snoozedUntilMs,
-                blockedPackagesJson = blockedJson
+                blockedPackages = blockedPackages,
+                alarmToneLabel = alarmToneLabel,
+                breakMinutes = breakMinutes,
+                breakCount = breakCount,
+                blockNotifications = blockNotifications,
+                blockHomeScreen = false,
+                oneTimeDateKey = oneTimeDateKey
             )
-            val resolvedStatus = when {
-                !candidate.isEnabled -> existing?.status?.takeIf { it == ScheduleStatus.PAUSED } ?: ScheduleStatus.SCHEDULED
-                isScheduleWindowActiveNow(candidate, nowDt) -> ScheduleStatus.ACTIVE
-                else -> ScheduleStatus.SCHEDULED
-            }
-            val persistedId = scheduleDao.upsert(candidate.copy(status = resolvedStatus))
-            val finalId = if (candidate.id > 0L) candidate.id else persistedId
-            prefsRepo.upsertSchedulePolicy(
-                ScheduleExtraPolicy(
-                    scheduleId = finalId,
-                    alarmToneLabel = alarmToneLabel,
-                    breakMinutes = breakMinutes,
-                    breakCount = breakCount,
-                    blockNotifications = blockNotifications,
-                    blockHomeScreen = blockHomeScreen
-                )
-            )
-            ScheduleAlarmManager.reconcileActiveScheduleStatuses(appContext)
+            handleScheduleMutationResult(result)
         }
     }
 
     fun deleteSchedule(scheduleId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val existing = scheduleDao.getById(scheduleId)
-            if (isScheduleLockedStrictNow(existing)) return@launch
-            scheduleDao.deleteById(scheduleId)
-            prefsRepo.removeSchedulePolicy(scheduleId)
-            strictLockDao.deleteById("schedule_$scheduleId")
-            DirectBootLockStore.removeLock(appContext, "schedule_$scheduleId")
-            ScheduleAlarmManager.cancelScheduleById(appContext, scheduleId)
-            ScheduleAlarmManager.reconcileActiveScheduleStatuses(appContext)
+        viewModelScope.launch {
+            handleScheduleMutationResult(scheduleMutations.delete(scheduleId))
         }
     }
 

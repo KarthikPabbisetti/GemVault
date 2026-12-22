@@ -131,7 +131,8 @@ class AuditRegressionFixesTest {
         )
         val encoded = ScheduleExtraPolicy.encodeMap(originalPolicies)
         val decoded = ScheduleExtraPolicy.decodeMap(encoded)
-        assertEquals(originalPolicies, decoded)
+        val expectedNormalized = originalPolicies.mapValues { (_, p) -> p.copy(blockHomeScreen = false) }
+        assertEquals(expectedNormalized, decoded)
     }
 
     @Test

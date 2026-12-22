@@ -146,6 +146,14 @@ class StrictLockRecoveryRepository internal constructor(
         )
     }
 
+    internal fun findActiveLockForOwnerLocked(
+        owner: LockOwnerKey
+    ): DirectBootLockSnapshot? {
+        val doc = (DirectBootLockStore.readDocument(dePrefsProvider()) as? DirectBootReadResult.Valid)
+            ?.document ?: return null
+        return doc.active.firstOrNull { it.ownerKey() == owner }
+    }
+
     internal fun findActiveInstanceIdLocked(
         owner: LockOwnerKey,
         expectedStartWallMs: Long
