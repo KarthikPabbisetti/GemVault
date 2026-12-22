@@ -56,6 +56,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.time.LocalDateTime
 import java.util.Locale
@@ -163,6 +166,7 @@ class ShortsBlockerService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        _isServiceConnected.value = true
         serviceScope.cancel()
         serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         AccessibilityOverlayBridge.attach(this)
@@ -190,11 +194,13 @@ class ShortsBlockerService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        _isServiceConnected.value = false
         cleanupLifecycle()
         super.onDestroy()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        _isServiceConnected.value = false
         cleanupLifecycle()
         return super.onUnbind(intent)
     }
@@ -1599,6 +1605,9 @@ class ShortsBlockerService : AccessibilityService() {
             "com.android.permissioncontroller",
             "com.google.android.permissioncontroller"
         )
+
+        private val _isServiceConnected = MutableStateFlow(false)
+        val isServiceConnected: StateFlow<Boolean> = _isServiceConnected.asStateFlow()
 
         fun isServiceActive(): Boolean = AccessibilityOverlayBridge.getService() != null
 

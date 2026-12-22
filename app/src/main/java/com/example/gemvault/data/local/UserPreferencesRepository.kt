@@ -302,6 +302,35 @@ class UserPreferencesRepository(
         }
     }
 
+    val confirmedOemHealthSteps: Flow<Set<String>> = dataStore.data
+        .catch { exception ->
+            if (exception is IOException) {
+                emit(emptyPreferences())
+            } else {
+                throw exception
+            }
+        }
+        .map { prefs -> prefs[Keys.OEM_HEALTH_CONFIRMED_STEPS] ?: emptySet() }
+
+    suspend fun setOemHealthStepConfirmed(stepId: String, confirmed: Boolean) {
+        if (stepId.isBlank()) return
+        dataStore.edit { prefs ->
+            val current = prefs[Keys.OEM_HEALTH_CONFIRMED_STEPS]?.toMutableSet() ?: mutableSetOf()
+            if (confirmed) {
+                current.add(stepId)
+            } else {
+                current.remove(stepId)
+            }
+            prefs[Keys.OEM_HEALTH_CONFIRMED_STEPS] = current
+        }
+    }
+
+    suspend fun clearOemHealthConfirmations() {
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.OEM_HEALTH_CONFIRMED_STEPS)
+        }
+    }
+
     suspend fun upsertSchedulePolicy(policy: ScheduleExtraPolicy) {
         if (policy.scheduleId <= 0L) return
         dataStore.edit { prefs ->
@@ -345,6 +374,7 @@ class UserPreferencesRepository(
         val STUDY_HOME_INITIALIZED = booleanPreferencesKey("study_home_initialized")
         val APP_LIMIT_POLICIES_JSON = stringPreferencesKey("app_limit_policies_json")
         val SCHEDULE_POLICIES_JSON = stringPreferencesKey("schedule_policies_json")
+        val OEM_HEALTH_CONFIRMED_STEPS = stringSetPreferencesKey("oem_health_confirmed_steps")
     }
 
     companion object {
