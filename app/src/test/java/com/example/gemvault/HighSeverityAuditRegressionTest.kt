@@ -14,9 +14,12 @@ import com.example.gemvault.blocker.BrowserBlockReason
 import com.example.gemvault.blocker.BrowserBlockerEngine
 import com.example.gemvault.data.local.DirectBootLockStore
 import com.example.gemvault.data.local.GemVaultDatabase
+import com.example.gemvault.data.local.entity.FocusSessionEntity
 import com.example.gemvault.data.local.entity.ScheduleEntity
 import com.example.gemvault.data.local.entity.StrictLockStateEntity
 import com.example.gemvault.data.local.entity.WebsiteRuleEntity
+import com.example.gemvault.data.local.model.FocusMode
+import com.example.gemvault.data.local.model.FocusSessionStatus
 import com.example.gemvault.data.local.model.ScheduleType
 import com.example.gemvault.data.local.model.WebsiteRuleType
 import com.example.gemvault.focus.FocusEngineCoordinator
@@ -266,6 +269,18 @@ class HighSeverityAuditRegressionTest {
     fun reconcileStrictLockStores_preservesActiveDbOnlyLockAndRestoresMirror() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val db = GemVaultDatabase.getInstance(context)
+        db.focusSessionDao().insertNew(
+            FocusSessionEntity(
+                id = 41L,
+                mode = FocusMode.TIMER,
+                tagId = 1L,
+                targetDurationMs = 60_000L,
+                actualDurationMs = 0L,
+                status = FocusSessionStatus.RUNNING,
+                dayKey = "2026-12-20",
+                startWallMs = 10_000L
+            )
+        )
         val lock = StrictLockStateEntity(
             lockId = "db_only_active",
             sourceType = "FOCUS_SESSION",
@@ -296,6 +311,18 @@ class HighSeverityAuditRegressionTest {
     fun reconcileStrictLockStores_rebasesDbOnlyLockAcrossReboot_withoutResettingDuration() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val db = GemVaultDatabase.getInstance(context)
+        db.focusSessionDao().insertNew(
+            FocusSessionEntity(
+                id = 43L,
+                mode = FocusMode.TIMER,
+                tagId = 1L,
+                targetDurationMs = 30 * 60_000L,
+                actualDurationMs = 0L,
+                status = FocusSessionStatus.RUNNING,
+                dayKey = "2026-12-20",
+                startWallMs = 100_000L
+            )
+        )
         val lock = StrictLockStateEntity(
             lockId = "db_only_reboot",
             sourceType = "FOCUS_SESSION",
@@ -334,6 +361,18 @@ class HighSeverityAuditRegressionTest {
     fun reconcileStrictLockStores_deletesOnlyDbOnlyLockProvenExpired() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val db = GemVaultDatabase.getInstance(context)
+        db.focusSessionDao().insertNew(
+            FocusSessionEntity(
+                id = 42L,
+                mode = FocusMode.TIMER,
+                tagId = 1L,
+                targetDurationMs = 5_000L,
+                actualDurationMs = 0L,
+                status = FocusSessionStatus.RUNNING,
+                dayKey = "2026-12-20",
+                startWallMs = 10_000L
+            )
+        )
         val lock = StrictLockStateEntity(
             lockId = "db_only_expired",
             sourceType = "FOCUS_SESSION",

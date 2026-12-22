@@ -24,9 +24,16 @@ import com.example.gemvault.DetoxTimerManager
 import com.example.gemvault.MainActivity
 import com.example.gemvault.R
 import com.example.gemvault.data.local.DirectBootLockStore
+import com.example.gemvault.data.local.DirectBootReadResult
 import com.example.gemvault.data.local.GemVaultDatabase
+import com.example.gemvault.data.local.LockOwnerKey
+import com.example.gemvault.data.local.LockTerminalReason
+import com.example.gemvault.data.local.StrictLockMutationCoordinator
+import com.example.gemvault.data.local.StrictLockRecoveryRepository
 import com.example.gemvault.data.local.StreakCalculator
 import com.example.gemvault.data.local.UserPreferencesRepository
+import com.example.gemvault.data.local.instanceKey
+import com.example.gemvault.data.local.legacyLockInstanceId
 import com.example.gemvault.data.local.entity.ScheduleEntity
 import com.example.gemvault.data.local.entity.StreakRecordEntity
 import com.example.gemvault.data.local.entity.StrictLockStateEntity
@@ -425,74 +432,110 @@ object ScheduleAlarmManager {
         val bootCount = DetoxTimerManager.getCurrentBootCount(appContext)
         var anyActiveScheduleRequestsDnd = false
 
-        for (schedule in schedules) {
-            val isWindowActive = isScheduleWindowActiveNow(schedule, now)
-            val lockId = "schedule_${schedule.id}"
-            val extraPolicy = schedulePolicies[schedule.id]
+        val lockRepository = StrictLockRecoveryRepository.getInstance(appContext)
+        StrictLockMutationCoordinator.serialized {
+            for (schedule in schedules) {
+                val isWindowActive = isScheduleWindowActiveNow(schedule, now)
+                val lockId = "schedule_${schedule.id}"
+                val extraPolicy = schedulePolicies[schedule.id]
 
-            if (isWindowActive) {
-                val effectiveSchedule = if (schedule.status != ScheduleStatus.ACTIVE) {
-                    val latest = dao.getById(schedule.id)
-                    if (latest == null || !isScheduleWindowActiveNow(latest, now)) {
-                        continue
-                    }
-                    if (latest.status == ScheduleStatus.ACTIVE) {
+                if (isWindowActive) {
+                    val effectiveSchedule = if (schedule.status != ScheduleStatus.ACTIVE) {
+                        val latest = dao.getById(schedule.id)
+                        if (latest == null || !isScheduleWindowActiveNow(latest, now)) {
+                            continue
+                        }
+                        if (latest.status == ScheduleStatus.ACTIVE) {
+                            latest
+                        } else if (dao.activateIfEligible(latest.id, latest.status, nowMs) == 1) {
+                            latest.copy(status = ScheduleStatus.ACTIVE, snoozedUntilMs = null)
+                        } else {
+                            continue
+                        }
+                    } else {
+                        val latest = dao.getById(schedule.id)
+                        if (latest == null || !isScheduleWindowActiveNow(latest, now)) {
+                            continue
+                        }
                         latest
-                    } else if (dao.activateIfEligible(latest.id, latest.status, nowMs) == 1) {
-                        latest.copy(status = ScheduleStatus.ACTIVE, snoozedUntilMs = null)
-                    } else {
-                        continue
                     }
-                } else {
-                    val latest = dao.getById(schedule.id)
-                    if (latest == null || !isScheduleWindowActiveNow(latest, now)) {
-                        continue
+                    if (extraPolicy?.blockNotifications == true) {
+                        anyActiveScheduleRequestsDnd = true
                     }
-                    latest
-                }
-                if (extraPolicy?.blockNotifications == true) {
-                    anyActiveScheduleRequestsDnd = true
-                }
-                val needsLock = effectiveSchedule.isStrict
-                if (needsLock) {
-                    val window = ScheduleTriggerCalculator.computeUpcomingWindow(effectiveSchedule, now)
-                    val remainingMs = activeRemainingMs(window, nowMs)
-                    if (remainingMs == null) {
-                        db.strictLockStateDao().deleteById(lockId)
-                        DirectBootLockStore.removeLock(appContext, lockId)
+                    val needsLock = effectiveSchedule.isStrict
+                    if (needsLock) {
+                        val window = ScheduleTriggerCalculator.computeUpcomingWindow(effectiveSchedule, now)
+                        val remainingMs = activeRemainingMs(window, nowMs)
+                        if (window == null || remainingMs == null) {
+                            terminateExistingScheduleLockLocked(
+                                appContext = appContext,
+                                db = db,
+                                lockRepository = lockRepository,
+                                lockId = lockId,
+                                scheduleId = effectiveSchedule.id,
+                                reason = LockTerminalReason.EXPIRED,
+                                terminalWallMs = nowMs
+                            )
+                        } else {
+                            val lock = StrictLockStateEntity(
+                                lockId = lockId,
+                                sourceType = "SCHEDULE",
+                                sourceId = effectiveSchedule.id.toString(),
+                                startWallMs = window.startEpochMs,
+                                startElapsedRealtimeMs = nowElapsed,
+                                durationMs = remainingMs,
+                                bootCountAtStart = bootCount,
+                                hideHomeScreen = false,
+                                uninstallProtected = effectiveSchedule.isStrict,
+                                blockSplitScreen = effectiveSchedule.isStrict,
+                                blockFloatingWindow = effectiveSchedule.isStrict
+                            )
+                            val instanceId = "schedule-${effectiveSchedule.id}-${window.startEpochMs}"
+                            lockRepository.upsertValidatedLockLocked(
+                                entity = lock,
+                                instanceId = instanceId,
+                                nowElapsedMs = nowElapsed,
+                                nowWallMs = nowMs
+                            )
+                        }
                     } else {
-                        val lock = StrictLockStateEntity(
+                        terminateExistingScheduleLockLocked(
+                            appContext = appContext,
+                            db = db,
+                            lockRepository = lockRepository,
                             lockId = lockId,
-                            sourceType = "SCHEDULE",
-                            sourceId = effectiveSchedule.id.toString(),
-                            startWallMs = nowMs,
-                            startElapsedRealtimeMs = nowElapsed,
-                            durationMs = remainingMs,
-                            bootCountAtStart = bootCount,
-                            hideHomeScreen = false,
-                            uninstallProtected = effectiveSchedule.isStrict,
-                            blockSplitScreen = effectiveSchedule.isStrict,
-                            blockFloatingWindow = effectiveSchedule.isStrict
+                            scheduleId = effectiveSchedule.id,
+                            reason = LockTerminalReason.POLICY_REMOVED,
+                            terminalWallMs = nowMs
                         )
-                        db.strictLockStateDao().upsert(lock)
-                        DirectBootLockStore.upsertLock(appContext, lock, nowElapsed, nowMs)
                     }
                 } else {
-                    db.strictLockStateDao().deleteById(lockId)
-                    DirectBootLockStore.removeLock(appContext, lockId)
-                }
-            } else {
-                db.strictLockStateDao().deleteById(lockId)
-                DirectBootLockStore.removeLock(appContext, lockId)
-                val snoozed = schedule.snoozedUntilMs?.let { it > nowMs } == true
-                if (schedule.status == ScheduleStatus.ACTIVE && schedule.isEnabled && !snoozed) {
-                    completeScheduleInTransaction(
+                    val snoozed = schedule.snoozedUntilMs?.let { it > nowMs } == true
+                    val completed = if (schedule.status == ScheduleStatus.ACTIVE && schedule.isEnabled && !snoozed) {
+                        completeScheduleInTransaction(
+                            db = db,
+                            scheduleId = schedule.id,
+                            nowMs = nowMs,
+                            accountingDay = now.toLocalDate(),
+                            goalMinutes = goalMinutes,
+                            expectedSchedule = schedule
+                        )
+                    } else {
+                        false
+                    }
+                    val termReason = when {
+                        completed -> LockTerminalReason.COMPLETED
+                        !schedule.isEnabled -> LockTerminalReason.OWNER_REMOVED
+                        else -> LockTerminalReason.CANCELLED
+                    }
+                    terminateExistingScheduleLockLocked(
+                        appContext = appContext,
                         db = db,
+                        lockRepository = lockRepository,
+                        lockId = lockId,
                         scheduleId = schedule.id,
-                        nowMs = nowMs,
-                        accountingDay = now.toLocalDate(),
-                        goalMinutes = goalMinutes,
-                        expectedSchedule = schedule
+                        reason = termReason,
+                        terminalWallMs = nowMs
                     )
                 }
             }
@@ -512,6 +555,35 @@ object ScheduleAlarmManager {
             }
         }
         rearmAll(appContext, dao.getAll())
+    }
+
+    private suspend fun terminateExistingScheduleLockLocked(
+        appContext: Context,
+        db: GemVaultDatabase,
+        lockRepository: StrictLockRecoveryRepository,
+        lockId: String,
+        scheduleId: Long,
+        reason: LockTerminalReason,
+        terminalWallMs: Long
+    ) {
+        val owner = LockOwnerKey(lockId = lockId, sourceType = "SCHEDULE", sourceId = scheduleId.toString())
+        val deLock = (DirectBootLockStore.readDocument(appContext) as? DirectBootReadResult.Valid)
+            ?.document?.active?.firstOrNull { it.lockId == lockId && it.sourceType == "SCHEDULE" && it.sourceId == owner.sourceId }
+        val roomLock = db.strictLockStateDao().getById(lockId)
+            ?.takeIf { it.sourceType == "SCHEDULE" && it.sourceId == owner.sourceId }
+        if (deLock == null && roomLock == null) return
+
+        val expectedStartWallMs = roomLock?.startWallMs ?: deLock!!.startWallMs
+        val instanceId = deLock?.instanceKey()?.instanceId
+            ?: legacyLockInstanceId(lockId, owner.sourceType, owner.sourceId, expectedStartWallMs)
+        lockRepository.terminateLockOwnerLocked(
+            owner = owner,
+            instanceId = instanceId,
+            expectedStartWallMs = expectedStartWallMs,
+            reason = reason,
+            terminalWallMs = terminalWallMs,
+            deleteRoomRow = roomLock != null
+        )
     }
 }
 

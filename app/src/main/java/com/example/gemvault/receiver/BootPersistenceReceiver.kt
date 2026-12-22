@@ -11,12 +11,10 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.gemvault.DetoxTimerManager
-import com.example.gemvault.data.local.DirectBootLockMath
-import com.example.gemvault.data.local.DirectBootLockSnapshot
 import com.example.gemvault.data.local.DirectBootLockStore
 import com.example.gemvault.data.local.GemVaultDatabase
+import com.example.gemvault.data.local.StrictLockRecoveryRepository
 import com.example.gemvault.data.local.UserStorageAvailability
-import com.example.gemvault.data.local.entity.StrictLockStateEntity
 import com.example.gemvault.scheduler.ScheduleAlarmManager
 import com.example.gemvault.scheduler.ServiceHealthWatchdog
 
@@ -114,77 +112,12 @@ internal suspend fun reconcileStrictLockStores(
     if (!UserStorageAvailability.isCredentialStorageAvailable(appContext)) {
         return
     }
-    val db = GemVaultDatabase.getInstance(appContext)
-    val activeDirectBootLocks = DirectBootLockStore.reconcileAll(
-        appContext,
+    StrictLockRecoveryRepository.getInstance(appContext).reconcileAll(
+        ceUnlocked = true,
         currentElapsedMs = currentElapsedMs,
         nowWallMs = nowWallMs,
         currentBootCount = currentBootCount
     )
-    val activeIds = activeDirectBootLocks.map { it.lockId }.toSet()
-    val dbLocks = db.strictLockStateDao().getAllActive()
-
-    for (lock in dbLocks) {
-        if (lock.lockId in activeIds) continue
-        val candidate = DirectBootLockSnapshot(
-            lockId = lock.lockId,
-            sourceType = lock.sourceType,
-            sourceId = lock.sourceId,
-            startWallMs = lock.startWallMs,
-            startElapsedRealtimeMs = lock.startElapsedRealtimeMs,
-            lastKnownElapsedRealtimeMs = lock.startElapsedRealtimeMs,
-            lastKnownWallMs = lock.startWallMs,
-            durationMs = lock.durationMs,
-            bootCountAtStart = lock.bootCountAtStart,
-            accumulatedPreRebootMs = lock.accumulatedPreRebootMs,
-            hideHomeScreen = lock.hideHomeScreen,
-            blockSplitScreen = lock.blockSplitScreen,
-            blockFloatingWindow = lock.blockFloatingWindow,
-            uninstallProtected = lock.uninstallProtected
-        )
-        val restored = DirectBootLockMath.reconcile(
-            candidate,
-            currentElapsedMs,
-            nowWallMs,
-            currentBootCount
-        ).updated
-        if (restored == null) {
-            // Missing DE state is not proof of expiry; delete only when reconciliation proves it.
-            db.strictLockStateDao().deleteById(lock.lockId)
-            continue
-        }
-
-        val restoredEntity = lock.copy(
-            startElapsedRealtimeMs = restored.startElapsedRealtimeMs,
-            bootCountAtStart = restored.bootCountAtStart,
-            accumulatedPreRebootMs = restored.accumulatedPreRebootMs
-        )
-        db.strictLockStateDao().upsert(restoredEntity)
-        DirectBootLockStore.upsertLock(
-            appContext,
-            restoredEntity,
-            nowElapsedMs = restored.lastKnownElapsedRealtimeMs,
-            nowWallMs = restored.lastKnownWallMs
-        )
-    }
-
-    val updatedLocks = activeDirectBootLocks.map { snap ->
-        StrictLockStateEntity(
-            lockId = snap.lockId,
-            sourceType = snap.sourceType,
-            sourceId = snap.sourceId,
-            startWallMs = snap.startWallMs,
-            startElapsedRealtimeMs = snap.startElapsedRealtimeMs,
-            durationMs = snap.durationMs,
-            bootCountAtStart = snap.bootCountAtStart,
-            accumulatedPreRebootMs = snap.accumulatedPreRebootMs,
-            hideHomeScreen = snap.hideHomeScreen,
-            blockSplitScreen = snap.blockSplitScreen,
-            blockFloatingWindow = snap.blockFloatingWindow,
-            uninstallProtected = snap.uninstallProtected
-        )
-    }
-    updatedLocks.forEach { db.strictLockStateDao().upsert(it) }
 }
 
 class BootReconciliationWorker(

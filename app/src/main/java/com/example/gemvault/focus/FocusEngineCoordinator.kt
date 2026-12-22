@@ -11,10 +11,16 @@ import com.example.gemvault.DetoxTimerManager
 import com.example.gemvault.ExternalDetectionRules
 import com.example.gemvault.ShortsDetectionRules
 import com.example.gemvault.data.local.DirectBootLockStore
+import com.example.gemvault.data.local.DirectBootReadResult
 import com.example.gemvault.data.local.GemVaultDatabase
+import com.example.gemvault.data.local.LockOwnerKey
+import com.example.gemvault.data.local.LockTerminalReason
+import com.example.gemvault.data.local.StrictLockMutationCoordinator
+import com.example.gemvault.data.local.StrictLockRecoveryRepository
 import com.example.gemvault.data.local.StreakCalculator
 import com.example.gemvault.data.local.UserPreferencesRepository
 import com.example.gemvault.data.local.UserStorageAvailability
+import com.example.gemvault.data.local.instanceKey
 import com.example.gemvault.data.usage.AppCategoryClassifier
 import com.example.gemvault.scheduler.ScheduleAlarmManager
 import com.example.gemvault.service.FocusChimePlayer
@@ -57,6 +63,7 @@ class FocusEngineCoordinator private constructor(
     context: Context,
     databaseOverride: GemVaultDatabase? = null,
     checkpointStoreOverride: FocusCheckpointStore? = null,
+    lockRepositoryOverride: StrictLockRecoveryRepository? = null,
     autoRestoreOnInit: Boolean = true
 ) {
 
@@ -67,6 +74,9 @@ class FocusEngineCoordinator private constructor(
     private val db by lazy { databaseOverride ?: GemVaultDatabase.getInstance(appContext) }
     private val prefsRepo by lazy { UserPreferencesRepository.create(appContext) }
     private val checkpointStore by lazy { checkpointStoreOverride ?: FocusCheckpointStore(appContext) }
+    private val lockRepository by lazy {
+        lockRepositoryOverride ?: StrictLockRecoveryRepository.getInstance(appContext)
+    }
     private val notificationManager by lazy {
         appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     }
@@ -82,8 +92,45 @@ class FocusEngineCoordinator private constructor(
 
     private val focusJustExpired = AtomicBoolean(false)
     private var activeInstanceId: String? = null
+    private var activeLockInstanceId: String? = null
+    private var activeLockStartWallMs: Long? = null
     @Volatile
     private var lastCheckpointSaveElapsedMs: Long = 0L
+
+    private fun generatePolicyInstanceId(sessionId: Long, startWallMs: Long): String =
+        "focus-$sessionId-$startWallMs-policy-${UUID.randomUUID()}"
+
+    private suspend fun withdrawStaleFocusLockIfPresentLocked(reason: LockTerminalReason) {
+        StrictLockMutationCoordinator.serialized {
+            val roomLock = db.strictLockStateDao().getById(STRICT_LOCK_ID)
+            if (roomLock != null && roomLock.sourceType == "FOCUS_SESSION") {
+                lockRepository.terminateLockOwnerLocked(
+                    owner = LockOwnerKey(STRICT_LOCK_ID, roomLock.sourceType, roomLock.sourceId),
+                    instanceId = activeLockInstanceId ?: "legacy-$STRICT_LOCK_ID-${roomLock.sourceType}-${roomLock.sourceId}-${roomLock.startWallMs}",
+                    expectedStartWallMs = roomLock.startWallMs,
+                    reason = reason,
+                    terminalWallMs = System.currentTimeMillis(),
+                    deleteRoomRow = true
+                )
+            } else {
+                val deRead = DirectBootLockStore.readDocument(appContext)
+                val deLock = (deRead as? DirectBootReadResult.Valid)?.document?.active
+                    ?.firstOrNull { it.lockId == STRICT_LOCK_ID && it.sourceType == "FOCUS_SESSION" }
+                if (deLock != null) {
+                    lockRepository.terminateLockOwnerLocked(
+                        owner = LockOwnerKey(STRICT_LOCK_ID, deLock.sourceType, deLock.sourceId),
+                        instanceId = deLock.instanceKey().instanceId,
+                        expectedStartWallMs = deLock.startWallMs,
+                        reason = reason,
+                        terminalWallMs = System.currentTimeMillis(),
+                        deleteRoomRow = false
+                    )
+                }
+            }
+        }
+        activeLockInstanceId = null
+        activeLockStartWallMs = null
+    }
 
     private enum class FinalizeResult {
         APPLIED,
@@ -140,8 +187,7 @@ class FocusEngineCoordinator private constructor(
         withContext(Dispatchers.IO) {
             try {
                 checkpointStore.clearChecked()
-                runCatching { DirectBootLockStore.removeLock(appContext, STRICT_LOCK_ID) }
-                runCatching { db.strictLockStateDao().deleteById(STRICT_LOCK_ID) }
+                withdrawStaleFocusLockIfPresentLocked(LockTerminalReason.CANCELLED)
                 recoverOrphanRunningRowsLocked()
                 activeInstanceId = null
                 _runtimeState.value = null
@@ -179,8 +225,7 @@ class FocusEngineCoordinator private constructor(
                 is FocusCheckpointRead.Corrupt -> {
                     _runtimeState.value = null
                     activeInstanceId = null
-                    runCatching { DirectBootLockStore.removeLock(appContext, STRICT_LOCK_ID) }
-                    runCatching { db.strictLockStateDao().deleteById(STRICT_LOCK_ID) }
+                    withdrawStaleFocusLockIfPresentLocked(LockTerminalReason.CANCELLED)
                     _recoveryState.value = FocusRecoveryState.CORRUPT
                 }
                 is FocusCheckpointRead.UnsupportedVersion -> {
@@ -197,8 +242,7 @@ class FocusEngineCoordinator private constructor(
         if (saved.config.mode == FocusMode.STOPWATCH && saved.config.ultraFocus.strictMode) {
             _runtimeState.value = null
             activeInstanceId = null
-            runCatching { DirectBootLockStore.removeLock(appContext, STRICT_LOCK_ID) }
-            runCatching { db.strictLockStateDao().deleteById(STRICT_LOCK_ID) }
+            withdrawStaleFocusLockIfPresentLocked(LockTerminalReason.CANCELLED)
             _recoveryState.value = FocusRecoveryState.CORRUPT
             return
         }
@@ -1020,6 +1064,11 @@ class FocusEngineCoordinator private constructor(
                 safeUltra.uninstallProtection ||
                 safeUltra.blockHomeScreen
             if (needsLockEntity && remainingMs > 0L) {
+                val lockInstanceId = if (activeLockInstanceId != null && activeLockStartWallMs == updated.startWallMs) {
+                    activeLockInstanceId!!
+                } else {
+                    generatePolicyInstanceId(updated.sessionId, updated.startWallMs)
+                }
                 val lockEntity = StrictLockStateEntity(
                     lockId = STRICT_LOCK_ID,
                     sourceType = "FOCUS_SESSION",
@@ -1034,11 +1083,34 @@ class FocusEngineCoordinator private constructor(
                     blockFloatingWindow = safeUltra.strictMode,
                     uninstallProtected = safeUltra.uninstallProtection
                 )
-                db.strictLockStateDao().upsert(lockEntity)
-                DirectBootLockStore.upsertLock(appContext, lockEntity, nowElapsed, nowWall)
+                val persisted = lockRepository.upsertValidatedLock(
+                    entity = lockEntity,
+                    instanceId = lockInstanceId,
+                    nowElapsedMs = nowElapsed,
+                    nowWallMs = nowWall
+                )
+                if (persisted) {
+                    activeLockInstanceId = lockInstanceId
+                    activeLockStartWallMs = updated.startWallMs
+                } else {
+                    _recoveryState.value = FocusRecoveryState.REPAIR_PENDING
+                }
             } else {
-                db.strictLockStateDao().deleteById(STRICT_LOCK_ID)
-                DirectBootLockStore.removeLock(appContext, STRICT_LOCK_ID)
+                val lockInstance = activeLockInstanceId
+                    ?: FocusCheckpointStore.legacyInstanceId(updated.sessionId, updated.startWallMs)
+                val removed = lockRepository.terminateLockOwner(
+                    owner = LockOwnerKey(STRICT_LOCK_ID, "FOCUS_SESSION", updated.sessionId.toString()),
+                    instanceId = lockInstance,
+                    expectedStartWallMs = updated.startWallMs,
+                    reason = LockTerminalReason.POLICY_REMOVED,
+                    terminalWallMs = nowWall,
+                    deleteRoomRow = true
+                )
+                activeLockInstanceId = null
+                activeLockStartWallMs = null
+                if (!removed) {
+                    _recoveryState.value = FocusRecoveryState.REPAIR_PENDING
+                }
             }
 
             if (safeUltra.blockNotifications && !prevUltra.blockNotifications) {
@@ -1160,8 +1232,23 @@ class FocusEngineCoordinator private constructor(
         }
     }
 
-    private suspend fun withdrawFocusLockRestrictionLocked(state: FocusRuntimeState) {
-        runCatching { DirectBootLockStore.removeLock(appContext, STRICT_LOCK_ID) }
+    private suspend fun withdrawFocusLockRestrictionLocked(
+        state: FocusRuntimeState,
+        reason: LockTerminalReason,
+        terminalWallMs: Long,
+        lockInstanceId: String
+    ): Boolean {
+        val owner = LockOwnerKey(STRICT_LOCK_ID, "FOCUS_SESSION", state.sessionId.toString())
+        val resolvedInstanceId = lockRepository.findActiveInstanceIdLocked(owner, state.startWallMs)
+            ?: lockInstanceId
+        return lockRepository.terminateLockOwnerLocked(
+            owner = owner,
+            instanceId = resolvedInstanceId,
+            expectedStartWallMs = state.startWallMs,
+            reason = reason,
+            terminalWallMs = terminalWallMs,
+            deleteRoomRow = false
+        )
     }
 
     private suspend fun finishLocked(
@@ -1220,44 +1307,64 @@ class FocusEngineCoordinator private constructor(
         checkpointSaveFailed: Boolean = false
     ): FinishOutcome {
         val finalState = pending.finalState
+        val lockReason = if (pending.completedNaturally) {
+            LockTerminalReason.COMPLETED
+        } else {
+            LockTerminalReason.CANCELLED
+        }
+        val lockInstanceId = activeLockInstanceId ?: pending.instanceId
 
-        // Step 3: Withdraw active DE/fast-path restriction.
-        withdrawFocusLockRestrictionLocked(finalState)
-
-        // Step 4: Read goalMinutes outside transaction, then finalize Room atomically.
+        // Step 4 goalMinutes read strictly OUTSIDE Room transaction and lock coordinator.
         val configuredGoalMinutes = runCatching {
             prefsRepo.userPreferences.first().dailyFocusGoalMinutes
         }.getOrDefault(480)
 
-        val finalizeResult = db.withTransaction {
-            val result = finalizeRoomSessionLocked(pending)
-            db.strictLockStateDao().deleteIfOwnerMatches(
-                lockId = STRICT_LOCK_ID,
-                sourceType = "FOCUS_SESSION",
-                sourceId = finalState.sessionId.toString(),
-                startWallMs = finalState.startWallMs
+        var lockWithdrawFailed = false
+        val finalizeResult = StrictLockMutationCoordinator.serialized {
+            // Step 3: Withdraw active DE/fast-path restriction with durable terminal evidence.
+            val withdrawn = withdrawFocusLockRestrictionLocked(
+                state = finalState,
+                reason = lockReason,
+                terminalWallMs = pending.endWallMs,
+                lockInstanceId = lockInstanceId
             )
-            if (
-                pending.kind == FocusFinishKind.PERSIST &&
-                result == FinalizeResult.APPLIED &&
-                pending.terminalStatus == FocusSessionStatus.COMPLETED
-            ) {
-                val persisted = db.focusSessionDao().getById(finalState.sessionId)
-                val day = persisted?.dayKey?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-                if (day != null) {
-                    updateStreakForDayInTransaction(day, configuredGoalMinutes)
-                }
+            if (!withdrawn) {
+                lockWithdrawFailed = true
             }
-            result
+
+            // Step 4: Finalize Room atomically inside the same serialization boundary.
+            db.withTransaction {
+                val result = finalizeRoomSessionLocked(pending)
+                db.strictLockStateDao().deleteIfOwnerMatches(
+                    lockId = STRICT_LOCK_ID,
+                    sourceType = "FOCUS_SESSION",
+                    sourceId = finalState.sessionId.toString(),
+                    startWallMs = finalState.startWallMs
+                )
+                if (
+                    pending.kind == FocusFinishKind.PERSIST &&
+                    result == FinalizeResult.APPLIED &&
+                    pending.terminalStatus == FocusSessionStatus.COMPLETED
+                ) {
+                    val persisted = db.focusSessionDao().getById(finalState.sessionId)
+                    val day = persisted?.dayKey?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+                    if (day != null) {
+                        updateStreakForDayInTransaction(day, configuredGoalMinutes)
+                    }
+                }
+                result
+            }
         }
 
         // Step 5: Clear checkpoint only on APPLIED or ALREADY_FINALIZED; preserve evidence otherwise.
         activeInstanceId = null
+        activeLockInstanceId = null
+        activeLockStartWallMs = null
         var checkpointClearFailed = false
         if (finalizeResult == FinalizeResult.APPLIED || finalizeResult == FinalizeResult.ALREADY_FINALIZED) {
             try {
                 checkpointStore.clearIfInstanceMatches(pending.instanceId)
-                if (checkpointSaveFailed) {
+                if (checkpointSaveFailed || lockWithdrawFailed) {
                     _recoveryState.value = FocusRecoveryState.REPAIR_PENDING
                 }
             } catch (_: FocusCheckpointPersistenceException) {
@@ -1313,6 +1420,7 @@ class FocusEngineCoordinator private constructor(
             ultra.uninstallProtection ||
             ultra.blockHomeScreen
         if (needsLockEntity) {
+            val lockInstanceId = generatePolicyInstanceId(state.sessionId, nowWall)
             val lockEntity = StrictLockStateEntity(
                 lockId = STRICT_LOCK_ID,
                 sourceType = "FOCUS_SESSION",
@@ -1327,8 +1435,18 @@ class FocusEngineCoordinator private constructor(
                 blockFloatingWindow = ultra.strictMode,
                 uninstallProtected = ultra.uninstallProtection
             )
-            db.strictLockStateDao().upsert(lockEntity)
-            DirectBootLockStore.upsertLock(appContext, lockEntity, nowElapsed, nowWall)
+            val persisted = lockRepository.upsertValidatedLock(
+                entity = lockEntity,
+                instanceId = lockInstanceId,
+                nowElapsedMs = nowElapsed,
+                nowWallMs = nowWall
+            )
+            if (persisted) {
+                activeLockInstanceId = lockInstanceId
+                activeLockStartWallMs = nowWall
+            } else {
+                _recoveryState.value = FocusRecoveryState.REPAIR_PENDING
+            }
         }
 
         if (ultra.blockNotifications) {
@@ -1538,6 +1656,7 @@ class FocusEngineCoordinator private constructor(
             synchronized(this) {
                 runCatching { INSTANCE?.scope?.cancel() }
                 INSTANCE = null
+                StrictLockRecoveryRepository.resetForTest()
             }
         }
 
@@ -1545,11 +1664,13 @@ class FocusEngineCoordinator private constructor(
             context: Context,
             database: GemVaultDatabase,
             checkpointStore: FocusCheckpointStore,
+            lockRepository: StrictLockRecoveryRepository? = null,
             autoRestoreOnInit: Boolean = false
         ): FocusEngineCoordinator = FocusEngineCoordinator(
             context = context,
             databaseOverride = database,
             checkpointStoreOverride = checkpointStore,
+            lockRepositoryOverride = lockRepository,
             autoRestoreOnInit = autoRestoreOnInit
         )
 
