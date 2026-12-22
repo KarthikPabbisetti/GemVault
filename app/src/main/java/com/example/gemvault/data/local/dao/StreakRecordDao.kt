@@ -13,6 +13,31 @@ interface StreakRecordDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(record: StreakRecordEntity)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIfAbsent(record: StreakRecordEntity): Long
+
+    @Query(
+        "UPDATE streak_records SET schedulesCompleted = schedulesCompleted + 1 " +
+            "WHERE dayKey = :dayKey"
+    )
+    suspend fun incrementSchedulesCompleted(dayKey: String): Int
+
+    @Query(
+        "UPDATE streak_records " +
+            "SET focusMinutesLogged = :focusMinutesLogged, " +
+            "dailyGoalMinutes = :dailyGoalMinutes, " +
+            "goalMet = :goalMet, " +
+            "currentStreakCount = :currentStreakCount " +
+            "WHERE dayKey = :dayKey"
+    )
+    suspend fun updateFocusDerivedFields(
+        dayKey: String,
+        focusMinutesLogged: Int,
+        dailyGoalMinutes: Int,
+        goalMet: Boolean,
+        currentStreakCount: Int
+    ): Int
+
     @Query("SELECT * FROM streak_records WHERE dayKey = :dayKey")
     suspend fun getByDay(dayKey: String): StreakRecordEntity?
 
