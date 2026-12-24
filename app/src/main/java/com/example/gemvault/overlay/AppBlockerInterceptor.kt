@@ -40,6 +40,7 @@ object AppBlockerInterceptor {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val studySoftBackTracker = StudyModeSoftBackTracker()
+    private val stayInFocusExitGuard = StayInFocusExitGuard()
 
     private val mindfulPassUntilElapsedMs = ConcurrentHashMap<String, Long>()
     private val emergencyPassUntilElapsedMs = ConcurrentHashMap<String, Long>()
@@ -55,6 +56,11 @@ object AppBlockerInterceptor {
     private var pendingMindfulPausePackage: String? = null
 
     private val mindfulPausePostSeq = AtomicLong(0L)
+    private val hardBlockPostSeq = AtomicLong(0L)
+    @Volatile
+    private var pendingHardBlockRunnable: Runnable? = null
+    @Volatile
+    private var pendingMindfulPauseRunnable: Runnable? = null
 
     @Volatile
     private var cachedDayKey: String = ""
@@ -79,8 +85,12 @@ object AppBlockerInterceptor {
         return synchronized(this) {
             controller ?: BlockOverlayController(
                 context = context.applicationContext,
-                onStayInFocus = {
-                    BlockOverlayController.navigateHome(context.applicationContext)
+                onStayInFocus = { pkg ->
+                    val appCtx = context.applicationContext
+                    stayInFocusExitGuard.beginExit(pkg, SystemClock.elapsedRealtime())
+                    cancelPendingShows()
+                    lastHardBlockPackage = ""
+                    BlockOverlayController.navigateHome(appCtx)
                 },
                 onContinueMindfulPass = { pkg ->
                     val dayKey = LocalDate.now().toString()
@@ -125,10 +135,66 @@ object AppBlockerInterceptor {
                         surfaceKey = payload.softBackSurfaceKey,
                         pauseMedia = payload.softBackPauseMedia
                     )
+                },
+                beforeShowCheck = { pkg ->
+                    canAddOverlayForPackage(context.applicationContext, pkg)
                 }
             ).also { controller = it }
         }
     }
+
+    private fun cancelPendingShows() {
+        hardBlockPostSeq.incrementAndGet()
+        mindfulPausePostSeq.incrementAndGet()
+        pendingMindfulPausePackage = null
+        pendingHardBlockRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingHardBlockRunnable = null
+        pendingMindfulPauseRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingMindfulPauseRunnable = null
+        controller?.cancelPendingShow()
+    }
+
+    private fun canAddOverlayForPackage(context: Context, targetPackage: String): Boolean {
+        if (stayInFocusExitGuard.shouldSuppressShow(targetPackage, SystemClock.elapsedRealtime())) {
+            return false
+        }
+        val service = AccessibilityOverlayBridge.getService() ?: return true
+        val activeRoot = runCatching { service.rootInActiveWindow }.getOrNull() ?: return true
+        val activePkg = try {
+            activeRoot.packageName?.toString()
+        } finally {
+            @Suppress("DEPRECATION")
+            activeRoot.recycle()
+        }
+        if (!activePkg.isNullOrBlank()) {
+            if (isLauncherPackage(context, activePkg)) return false
+            if (activePkg != targetPackage) return false
+        }
+        return true
+    }
+
+    fun exitingBlockedPackage(): String? = stayInFocusExitGuard.exitingBlockedPackage
+
+    fun onHomeWindowEvent(nowElapsedMs: Long = SystemClock.elapsedRealtime()) {
+        stayInFocusExitGuard.onHomeEvent(nowElapsedMs)
+    }
+
+    fun shouldSuppressExitTransitionEvent(
+        eventPackage: String,
+        isWindowStateChanged: Boolean,
+        isWindowContentChanged: Boolean,
+        nowElapsedMs: Long = SystemClock.elapsedRealtime()
+    ): Boolean = stayInFocusExitGuard.shouldSuppressEvent(
+        eventPackage = eventPackage,
+        isWindowStateChanged = isWindowStateChanged,
+        isWindowContentChanged = isWindowContentChanged,
+        nowElapsedMs = nowElapsedMs
+    )
+
+    fun shouldSuppressExitTransitionShow(
+        targetPackage: String,
+        nowElapsedMs: Long = SystemClock.elapsedRealtime()
+    ): Boolean = stayInFocusExitGuard.shouldSuppressShow(targetPackage, nowElapsedMs)
 
     internal fun executeStudyModeSoftBack(
         context: Context,
@@ -172,6 +238,8 @@ object AppBlockerInterceptor {
         val appContext = context.applicationContext
         lastForegroundPackage = appContext.packageName
         lastHardBlockPackage = ""
+        stayInFocusExitGuard.clear()
+        cancelPendingShows()
         resetStudySoftBackState()
         dismissOverlay(appContext)
     }
@@ -190,8 +258,16 @@ object AppBlockerInterceptor {
     ) {
         val appContext = context.applicationContext
         val isFocusActive = FocusEngineCoordinator.getInstance(appContext).runtimeState.value != null
-        mainHandler.post {
-            getOrCreateController(appContext).show(
+        val token = hardBlockPostSeq.incrementAndGet()
+        pendingHardBlockRunnable?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            pendingHardBlockRunnable = null
+            if (hardBlockPostSeq.get() != token) return@Runnable
+            val ctrl = getOrCreateController(appContext)
+            if (!ctrl.isShowing && !canAddOverlayForPackage(appContext, packageName)) {
+                return@Runnable
+            }
+            ctrl.show(
                 BlockOverlayPayload.CalmHardBlock(
                     packageName = packageName,
                     appName = appName,
@@ -208,6 +284,8 @@ object AppBlockerInterceptor {
             lastHardBlockPackage = packageName
             lastHardBlockShownElapsedMs = SystemClock.elapsedRealtime()
         }
+        pendingHardBlockRunnable = runnable
+        mainHandler.post(runnable)
     }
 
     fun enforceWholeAppHardBlock(
@@ -221,6 +299,9 @@ object AppBlockerInterceptor {
         emergencyUsesRemaining: Int = 0
     ) {
         val appContext = context.applicationContext
+        if (stayInFocusExitGuard.shouldSuppressShow(packageName, SystemClock.elapsedRealtime())) {
+            return
+        }
         val isNewTransition = packageName != lastForegroundPackage
         lastForegroundPackage = packageName
         pendingMindfulPausePackage = null
@@ -231,11 +312,21 @@ object AppBlockerInterceptor {
                     .incrementBlockedAttempt(LocalDate.now().toString(), packageName)
             }
         }
-        mainHandler.post {
-            if (lastForegroundPackage != packageName) return@post
+        val token = hardBlockPostSeq.incrementAndGet()
+        pendingHardBlockRunnable?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            pendingHardBlockRunnable = null
+            if (hardBlockPostSeq.get() != token) return@Runnable
+            if (lastForegroundPackage != packageName) return@Runnable
+            if (stayInFocusExitGuard.shouldSuppressShow(packageName, SystemClock.elapsedRealtime())) {
+                return@Runnable
+            }
             val ctrl = getOrCreateController(appContext)
             if (ctrl.isShowingHardBlockForPackage(packageName)) {
-                return@post
+                return@Runnable
+            }
+            if (!ctrl.isShowing && !canAddOverlayForPackage(appContext, packageName)) {
+                return@Runnable
             }
             lastHardBlockPackage = packageName
             lastHardBlockShownElapsedMs = SystemClock.elapsedRealtime()
@@ -251,6 +342,8 @@ object AppBlockerInterceptor {
                 )
             )
         }
+        pendingHardBlockRunnable = runnable
+        mainHandler.post(runnable)
     }
 
     fun grantEmergencyPassGrace(
@@ -323,8 +416,7 @@ object AppBlockerInterceptor {
     fun dismissOverlay(context: Context) {
         val appContext = context.applicationContext
         lastHardBlockPackage = ""
-        pendingMindfulPausePackage = null
-        mindfulPausePostSeq.incrementAndGet()
+        cancelPendingShows()
         mainHandler.post {
             getOrCreateController(appContext).dismiss()
         }
@@ -476,15 +568,21 @@ object AppBlockerInterceptor {
                     val remainingBudgetMs = (effectiveBudgetMs - usedMs).coerceAtLeast(0L)
                     pendingMindfulPausePackage = packageName
                     val token = mindfulPausePostSeq.incrementAndGet()
-                    mainHandler.post {
+                    pendingMindfulPauseRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val runnable = Runnable {
+                        pendingMindfulPauseRunnable = null
                         if (lastForegroundPackage != packageName ||
                             pendingMindfulPausePackage != packageName ||
                             mindfulPausePostSeq.get() != token
                         ) {
-                            return@post
+                            return@Runnable
                         }
                         pendingMindfulPausePackage = null
-                        getOrCreateController(appContext).show(
+                        val ctrl = getOrCreateController(appContext)
+                        if (!ctrl.isShowing && !canAddOverlayForPackage(appContext, packageName)) {
+                            return@Runnable
+                        }
+                        ctrl.show(
                             BlockOverlayPayload.MindfulPause(
                                 packageName = packageName,
                                 appName = appName,
@@ -493,6 +591,8 @@ object AppBlockerInterceptor {
                             )
                         )
                     }
+                    pendingMindfulPauseRunnable = runnable
+                    mainHandler.post(runnable)
                     return@launch
                 } else if (pendingMindfulPausePackage == packageName ||
                     controller?.isShowingForPackage(packageName) == true ||

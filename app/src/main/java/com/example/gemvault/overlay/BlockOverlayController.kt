@@ -93,6 +93,7 @@ import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Holds a weak reference to the active AccessibilityService so [BlockOverlayController]
@@ -154,7 +155,8 @@ class BlockOverlayController(
     private val onUseEmergencyPass: (packageName: String) -> Unit = {},
     private val onSoftBackExit: (payload: BlockOverlayPayload.CalmHardBlock) -> Unit = {
         navigateHome(context.applicationContext)
-    }
+    },
+    private val beforeShowCheck: (packageName: String) -> Boolean = { true }
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -165,6 +167,9 @@ class BlockOverlayController(
     private var activePayload by mutableStateOf<BlockOverlayPayload?>(null)
     @Volatile
     private var showingPayload: BlockOverlayPayload? = null
+    private val showGeneration = AtomicLong(0L)
+    @Volatile
+    private var pendingShowRunnable: Runnable? = null
 
     val isShowing: Boolean get() = showingPayload != null
 
@@ -178,10 +183,27 @@ class BlockOverlayController(
             !current.softBackExit
     }
 
+    fun cancelPendingShow() {
+        showGeneration.incrementAndGet()
+        pendingShowRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingShowRunnable = null
+    }
+
     fun show(payload: BlockOverlayPayload) {
+        val gen = showGeneration.incrementAndGet()
+        pendingShowRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingShowRunnable = null
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { showInternal(payload) }
+            val runnable = Runnable {
+                pendingShowRunnable = null
+                if (showGeneration.get() != gen) return@Runnable
+                if (overlayRootView == null && !beforeShowCheck(payload.packageName)) return@Runnable
+                showInternal(payload)
+            }
+            pendingShowRunnable = runnable
+            mainHandler.post(runnable)
         } else {
+            if (overlayRootView == null && !beforeShowCheck(payload.packageName)) return
             showInternal(payload)
         }
     }
@@ -255,14 +277,17 @@ class BlockOverlayController(
                                 CalmLockOverlayContent(
                                     payload = item,
                                     onStayInFocus = {
+                                        cancelPendingShow()
                                         dismissInternal()
                                         dispatchExitForPayload(item)
                                     },
                                     onOpenYouTubeStudy = {
+                                        cancelPendingShow()
                                         dismissInternal()
                                         onOpenYouTubeStudySettings()
                                     },
                                     onUseEmergencyPass = {
+                                        cancelPendingShow()
                                         dismissInternal()
                                         onUseEmergencyPass(item.packageName)
                                     }
@@ -273,10 +298,12 @@ class BlockOverlayController(
                                     MindfulPauseOverlayContent(
                                         payload = item,
                                         onCloseAndStayFocused = {
+                                            cancelPendingShow()
                                             dismissInternal()
                                             onStayInFocus(item.packageName)
                                         },
                                         onContinuePass = {
+                                            cancelPendingShow()
                                             dismissInternal()
                                             onContinueMindfulPass(item.packageName)
                                         }
@@ -340,6 +367,7 @@ class BlockOverlayController(
     }
 
     fun dismiss() {
+        cancelPendingShow()
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { dismissInternal() }
         } else {
@@ -348,7 +376,9 @@ class BlockOverlayController(
     }
 
     private fun dismissInternal() {
+        cancelPendingShow()
         val root = overlayRootView
+        val cView = composeView
         val owner = lifecycleOwner
         val wm = currentWindowManager
         overlayRootView = null
@@ -357,6 +387,14 @@ class BlockOverlayController(
         currentWindowManager = null
         showingPayload = null
         activePayload = null
+        cView?.let {
+            it.animate().cancel()
+            it.clearAnimation()
+        }
+        root?.let {
+            it.animate().cancel()
+            it.clearAnimation()
+        }
         if (root != null && wm != null) {
             runCatching { wm.removeViewImmediate(root) }
         }

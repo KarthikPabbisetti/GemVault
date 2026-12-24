@@ -272,6 +272,33 @@ class BlockerEngineCoordinator private constructor(
         return activeStrictLocks().any { it.uninstallProtected }
     }
 
+    /**
+     * Zero-I/O, purely in-memory check over warm `@Volatile` fields for the synchronous
+     * top-of-callback anti-tamper guard in [com.example.gemvault.ShortsBlockerService].
+     * Never requires Device Admin to be active.
+     */
+    fun isAntiTamperActiveInMemory(): Boolean {
+        val current = snapshot
+        if (current.prefs.strictBlockUninstall) return true
+        val ultra = getActiveFocusState()?.config?.ultraFocus
+        if (ultra != null && (ultra.strictMode || ultra.uninstallProtection)) {
+            return true
+        }
+        if (current.strictLocks.any {
+                it.uninstallProtected || it.blockSplitScreen || it.blockFloatingWindow || it.hideHomeScreen
+            }
+        ) {
+            return true
+        }
+        if (current.schedules.isNotEmpty()) {
+            val now = LocalDateTime.now()
+            if (current.schedules.any { it.isStrict && isScheduleWindowActiveNow(it, now) }) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun isSplitScreenBlockedNow(): Boolean {
         if (!snapshot.isInitialized) {
             return DirectBootLockStore.evaluateActiveLocks(appContext).any { it.blockSplitScreen } ||
