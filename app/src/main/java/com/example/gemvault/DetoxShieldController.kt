@@ -76,12 +76,19 @@ class DetoxShieldController(context: Context) {
             persistCheckpoint = true
         )
 
+        val ytStrictEnabled = DetoxTimerManager.isStrictModeEnabled(storage, Platform.YOUTUBE)
+        val igStrictEnabled = DetoxTimerManager.isStrictModeEnabled(storage, Platform.INSTAGRAM)
+        val ytDetoxStrict = ytState.isActive && ytStrictEnabled &&
+            !FocusEngineCoordinator.isFocusOwnedYoutubeDetox(appContext)
+        val igDetoxStrict = igState.isActive && igStrictEnabled
+        ShortsBlockerService.updateCachedDetoxStrictState(ytDetoxStrict || igDetoxStrict)
+
         _uiState.update {
             DetoxShieldUiState(
                 ytState = ytState,
                 igState = igState,
-                ytStrictEnabled = DetoxTimerManager.isStrictModeEnabled(storage, Platform.YOUTUBE),
-                igStrictEnabled = DetoxTimerManager.isStrictModeEnabled(storage, Platform.INSTAGRAM),
+                ytStrictEnabled = ytStrictEnabled,
+                igStrictEnabled = igStrictEnabled,
                 isAccessibilityEnabled = isAccessibilityServiceEnabled(
                     appContext,
                     ShortsBlockerService::class.java
